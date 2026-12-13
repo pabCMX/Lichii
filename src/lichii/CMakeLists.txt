@@ -304,12 +304,14 @@ add_executable(lichii
     spotlight/ingame_menu.cpp spotlight/ingame_menu.h
     spotlight/shader_chip.cpp spotlight/shader_chip.h
     spotlight/startup_prompt.cpp spotlight/startup_prompt.h
+    spotlight/state_toast.cpp spotlight/state_toast.h
     spotlight/stopping_overlay.cpp spotlight/stopping_overlay.h
     spotlight/style.cpp spotlight/style.h
 
     data_dialog.h data_dialog.cpp
     ryujinx_dialog.h ryujinx_dialog.cpp
     main_window.h main_window.cpp main.ui
+    save_state_actions.h
 
     configuration/system/new_user_dialog.h configuration/system/new_user_dialog.cpp configuration/system/new_user_dialog.ui
     configuration/system/profile_avatar_dialog.h configuration/system/profile_avatar_dialog.cpp

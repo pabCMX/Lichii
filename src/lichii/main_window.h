@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -37,6 +38,7 @@
 #include "qt_common/util/game.h"
 #include "lichii/compatibility_report.h"
 #include "lichii/hotkeys.h"
+#include "lichii/spotlight/state_toast.h"
 #include "lichii/user_data_migration.h"
 
 #ifdef Q_OS_WIN
@@ -78,6 +80,9 @@ class QMenu;
 class QHBoxLayout;
 class WaitTreeWidget;
 class PerformanceOverlay;
+namespace Common::SaveState {
+class Progress;
+}
 namespace Spotlight {
 class FullscreenHint;
 class InGameBar;
@@ -287,6 +292,8 @@ private:
                             const bool tas_allowed = false);
 
     void InitializeWidgets();
+    /// Makes the Save State and Load State submenus with an action for each slot.
+    void InitializeStateMenus();
     void InitializeDebugWidgets();
     void InitializeRecentFileMenuActions();
 
@@ -298,6 +305,12 @@ private:
     void ConnectWidgetEvents();
     void ConnectMenuEvents();
     void UpdateMenuState();
+    /// Writes into each slot action whether its slot has a state and when it was saved.
+    void UpdateStateSlotTexts();
+    /// The folder of a slot of the game that runs now. Empty while no game process runs.
+    std::filesystem::path StateSlotFolder(int slot) const;
+    /// Shows text in the state toast over the game, when there is one.
+    void ShowStateToast(Spotlight::StateToast::Tone tone, const QString& text, int milliseconds);
 
     void SetupPrepareForSleep();
 
@@ -373,6 +386,8 @@ private slots:
     void OnStartGame();
     void OnRestartGame();
     void OnPauseGame();
+    /// A pause that Lichii makes itself: in the background, or before the PC sleeps.
+    void PauseAutomatically();
     void OnPauseContinueGame();
     void OnStopGame();
     void OnPrepareForSleep(bool prepare_sleep);
@@ -480,6 +495,11 @@ private slots:
     void OnCreateHomeMenuApplicationMenuShortcut();
     void OnCaptureScreenshot();
     void OnReportBug();
+    /// Save State (true) or Load State of a slot (1 to 5) of the Emulation menu. The work runs
+    /// on another thread. The state toast over the game and the status bar show its start and
+    /// its result.
+    void StartStateAction(int slot, bool save);
+    void OnStateActionDone();
     /// Checks for decryption keys; `prompt` asks to install them when they are missing.
     void OnCheckFirmwareDecryption(bool prompt = true);
 #ifdef __unix__
@@ -664,6 +684,8 @@ private:
     Spotlight::InGameMenu* ingame_menu = nullptr;
     Spotlight::FullscreenHint* fullscreen_hint = nullptr;
     Spotlight::FullscreenHint* fullscreen_shader_toast = nullptr;
+    /// Null under Gamescope, where overlay windows are off.
+    Spotlight::StateToast* state_toast = nullptr;
     QMenu* quick_controls = nullptr;
     QAction* ingame_menu_action = nullptr;
     QAction* tas_action = nullptr;
@@ -705,6 +727,30 @@ private:
 
     // Whether emulation is currently running in Lichii.
     bool emulation_running = false;
+
+    /// What a save or a load of the Emulation menu gave: the short text for the state toast,
+    /// and the whole text for the status bar.
+    struct StateActionResult {
+        bool done{};
+        QString mark;
+        QString message;
+    };
+    /// The Save State and Load State submenus, in the menu bar's and the running title bar's
+    /// Emulation menu, and their slot actions.
+    QMenu* save_state_menu = nullptr;
+    QMenu* load_state_menu = nullptr;
+    std::array<QAction*, 5> save_state_actions{};
+    std::array<QAction*, 5> load_state_actions{};
+    /// The save or load of the Emulation menu that runs now, and how far it is. The timer moves
+    /// the state toast's progress bar while it runs.
+    QFutureWatcher<StateActionResult> state_watcher;
+    std::shared_ptr<Common::SaveState::Progress> state_progress;
+    QTimer state_progress_timer;
+    bool state_busy = false;
+    /// A pause was asked for while a save or a load ran. It comes when that ends.
+    bool pause_after_state = false;
+    /// The same for a pause of PauseAutomatically. It is dropped when its reason ends first.
+    bool auto_pause_after_state = false;
     std::optional<CompatibilityReporting::Session> report_session;
     bool boot_in_progress = false;
     bool mod_store_open = false;

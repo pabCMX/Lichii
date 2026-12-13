@@ -12,11 +12,15 @@
 #endif
 
 #include <algorithm>
+#include <filesystem>
+#include <limits>
 #include <tuple>
 #include <utility>
 #include <QSysInfo>
 #include <boost/algorithm/string/split.hpp>
 #include "common/fs/path_util.h"
+#include "common/savestate/memory_image.h"
+#include "common/savestate/progress.h"
 #include "common/settings.h"
 #include "common/settings_enums.h"
 #include "common/shutdown_progress.h"
@@ -49,6 +53,7 @@
 #include "lichii/mod_store/mod_store_dialog.h"
 #include "lichii/nup_dialogs.h"
 #include "lichii/recommended_settings_dialog.h"
+#include "lichii/save_state_actions.h"
 #include "lichii/settings_transfer_dialog.h"
 #include "lichii/util/settings_archive.h"
 #include "lichii/shader_warm_dialog.h"
@@ -62,6 +67,7 @@
 #include "lichii/spotlight/settings_page.h"
 #include "lichii/spotlight/shader_chip.h"
 #include "lichii/spotlight/startup_prompt.h"
+#include "lichii/spotlight/state_toast.h"
 #include "lichii/spotlight/stopping_overlay.h"
 #include "lichii/spotlight/style.h"
 #include "lichii/spotlight/theme.h"
@@ -134,6 +140,8 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QLocale>
+#include <QLockFile>
 #include <QMimeData>
 #include <QPalette>
 #include <QPlainTextEdit>
@@ -265,6 +273,9 @@ static void KeepOnScreen(QWidget* window) {
 #include "core/tools/renderdoc.h"
 
 #include "core/perf_stats.h"
+#include "core/savestate/file_state.h"
+#include "core/savestate/manager.h"
+#include "core/savestate/store_prefill.h"
 
 #include "core/crypto/key_manager.h"
 
@@ -1380,6 +1391,7 @@ void MainWindow::InitializeWidgets() {
     ingame_menu_action =
         ui->menu_Emulation->addAction(tr("In-game Menu"), this, &MainWindow::ToggleInGameMenu);
     ingame_menu_action->setEnabled(false);
+    InitializeStateMenus();
 
     quick_controls = new Spotlight::Menu(this);
     quick_controls->setTitle(tr("Quick controls"));
@@ -1720,6 +1732,11 @@ void MainWindow::InitializeWidgets() {
         {ui->action_Fullscreen, ui->action_Capture_Screenshot, ui->action_Load_Amiibo});
     emulation_menu->AddSharedMenu(speed, Spotlight::Icon(u"timer", Spotlight::Color::MenuInk, 16));
     emulation_menu->addSeparator();
+    emulation_menu->AddSharedMenu(save_state_menu,
+                                  Spotlight::Icon(u"floppy-disk", Spotlight::Color::MenuInk, 16));
+    emulation_menu->AddSharedMenu(load_state_menu, Spotlight::Icon(u"arrow-counter-clockwise",
+                                                                   Spotlight::Color::MenuInk, 16));
+    emulation_menu->addSeparator();
     emulation_menu->addActions({ui->action_Configure_Current_Game, ui->action_Configure});
     show_hotkeys(emulation_menu, {{ui->action_Pause, "Continue/Pause Emulation"},
                                   {ui->action_Restart, "Restart Emulation"},
@@ -1782,8 +1799,38 @@ void MainWindow::InitializeWidgets() {
                 [this] { config->SaveShowFullscreenHint(false); });
         fullscreen_shader_toast =
             new Spotlight::FullscreenHint(Spotlight::FullscreenHint::Kind::Shaders, this);
+        state_toast = new Spotlight::StateToast(this);
     }
     UpdateStatusButtons();
+}
+
+void MainWindow::InitializeStateMenus() {
+    save_state_menu = new Spotlight::Menu(this);
+    save_state_menu->setTitle(tr("Sa&ve State"));
+    save_state_menu->setToolTipsVisible(true);
+    load_state_menu = new Spotlight::Menu(this);
+    load_state_menu->setTitle(tr("&Load State"));
+    load_state_menu->setToolTipsVisible(true);
+    for (int slot = 1; slot <= SaveStateActions::SLOT_COUNT; ++slot) {
+        QAction* const save = save_state_menu->addAction(tr("Slot &%1").arg(slot));
+        save->setToolTip(tr("Keeps the game as it is now in slot %1. The state stays on disk and "
+                            "loads in a later run of this game with this version of Lichii. A "
+                            "new save replaces it.")
+                             .arg(slot));
+        save->setEnabled(false);
+        QAction* const load = load_state_menu->addAction(tr("Slot &%1").arg(slot));
+        load->setToolTip(tr("Puts the game back to the state of slot %1.").arg(slot));
+        load->setEnabled(false);
+        save_state_actions[slot - 1] = save;
+        load_state_actions[slot - 1] = load;
+    }
+    // The texts read the slot folders, so they are fresh each time a menu opens.
+    for (QMenu* menu : {save_state_menu, load_state_menu}) {
+        connect(menu, &QMenu::aboutToShow, this, &MainWindow::UpdateStateSlotTexts);
+    }
+    ui->menu_Emulation->insertMenu(ui->action_Configure, save_state_menu);
+    ui->menu_Emulation->insertMenu(ui->action_Configure, load_state_menu);
+    ui->menu_Emulation->insertSeparator(ui->action_Configure);
 }
 
 void MainWindow::InitializeDebugWidgets() {
@@ -1895,6 +1942,12 @@ void MainWindow::InitializeHotkeys() {
     LinkActionShortcut(ui->action_Configure, QStringLiteral("Configure"));
     LinkActionShortcut(ui->action_Configure_Current_Game, QStringLiteral("Configure Current Game"));
     LinkActionShortcut(ingame_menu_action, QStringLiteral("In-game Menu"), true);
+    for (int slot = 1; slot <= SaveStateActions::SLOT_COUNT; ++slot) {
+        LinkActionShortcut(save_state_actions[slot - 1],
+                           QStringLiteral("Save State Slot %1").arg(slot));
+        LinkActionShortcut(load_state_actions[slot - 1],
+                           QStringLiteral("Load State Slot %1").arg(slot));
+    }
 
     static const QString main_window = QStringLiteral("Main Window");
     const auto connect_shortcut = [&]<typename Fn>(const QString& action_name, const Fn& function) {
@@ -2017,12 +2070,13 @@ void MainWindow::OnAppFocusStateChanged(Qt::ApplicationState state) {
     if (UISettings::values.pause_when_in_background) {
         if (QtCommon::emu_thread->IsRunning() &&
             (state & (Qt::ApplicationHidden | Qt::ApplicationInactive))) {
-            auto_paused = true;
-            OnPauseGame();
-        } else if (!QtCommon::emu_thread->IsRunning() && auto_paused &&
-                   (state & Qt::ApplicationActive)) {
-            auto_paused = false;
-            OnStartGame();
+            PauseAutomatically();
+        } else if (state & Qt::ApplicationActive) {
+            auto_pause_after_state = false;
+            if (!QtCommon::emu_thread->IsRunning() && auto_paused) {
+                auto_paused = false;
+                OnStartGame();
+            }
         }
     }
     if (UISettings::values.mute_when_in_background) {
@@ -2254,6 +2308,18 @@ void MainWindow::ConnectMenuEvents() {
     connect_menu(ui->action_Application_Menu, &MainWindow::OnCreateHomeMenuApplicationMenuShortcut);
     connect_menu(ui->action_Capture_Screenshot, &MainWindow::OnCaptureScreenshot);
     connect_menu(ui->action_Report_Bug, &MainWindow::OnReportBug);
+    for (int slot = 1; slot <= SaveStateActions::SLOT_COUNT; ++slot) {
+        connect_menu(save_state_actions[slot - 1], [this, slot] { StartStateAction(slot, true); });
+        connect_menu(load_state_actions[slot - 1], [this, slot] { StartStateAction(slot, false); });
+    }
+    connect(&state_watcher, &QFutureWatcher<StateActionResult>::finished, this,
+            &MainWindow::OnStateActionDone);
+    state_progress_timer.setInterval(100);
+    connect(&state_progress_timer, &QTimer::timeout, this, [this] {
+        if (state_toast != nullptr && state_progress != nullptr) {
+            state_toast->SetProgress(static_cast<int>(state_progress->Percent()));
+        }
+    });
 
     // TAS
     connect_menu(ui->action_TAS_Start, &MainWindow::OnTasStartStop);
@@ -2411,6 +2477,12 @@ void MainWindow::UpdateMenuState() {
 
     ui->action_Capture_Screenshot->setEnabled(emulation_running && !is_paused);
     ui->action_Report_Bug->setEnabled(emulation_running && !is_paused);
+    // A load of an empty slot is on too, so that its key says that the slot is empty.
+    const bool state_ready = SaveStateActions::Ready(emulation_running && !is_paused, state_busy);
+    for (std::size_t i = 0; i < save_state_actions.size(); ++i) {
+        save_state_actions[i]->setEnabled(state_ready);
+        load_state_actions[i]->setEnabled(state_ready);
+    }
 
     if (emulation_running && is_paused) {
         ui->action_Pause->setText(tr("&Continue"));
@@ -2453,10 +2525,13 @@ void MainWindow::OnPrepareForSleep(bool prepare_sleep) {
 
     if (prepare_sleep) {
         if (QtCommon::emu_thread->IsRunning()) {
-            auto_paused = true;
-            OnPauseGame();
+            PauseAutomatically();
         }
     } else {
+        // A waiting pause for the background stays: only the one for the sleep goes.
+        if (QGuiApplication::applicationState() == Qt::ApplicationActive) {
+            auto_pause_after_state = false;
+        }
         if (!QtCommon::emu_thread->IsRunning() && auto_paused) {
             auto_paused = false;
             OnStartGame();
@@ -3325,6 +3400,15 @@ bool MainWindow::OnShutdownBegin() {
     if (!emulation_running) {
         return false;
     }
+    // A save or a load holds the machine stopped: it ends before the shutdown starts, and its
+    // result is taken now, so it cannot reach the next game.
+    state_watcher.waitForFinished();
+    pause_after_state = false;
+    auto_pause_after_state = false;
+    OnStateActionDone();
+    if (state_toast != nullptr) {
+        state_toast->hide();
+    }
 
     // Closing Lichii itself (e.g. Alt+F4) leaves from fullscreen; only Stop returns to the list.
     if (ui->action_Fullscreen->isChecked() && !close_pending) {
@@ -3379,6 +3463,10 @@ bool MainWindow::OnShutdownBegin() {
     ui->action_Pause->setEnabled(false);
     ui->action_Restart->setEnabled(false);
     ui->action_Stop->setEnabled(false);
+    for (std::size_t i = 0; i < save_state_actions.size(); ++i) {
+        save_state_actions[i]->setEnabled(false);
+        load_state_actions[i]->setEnabled(false);
+    }
 
     return true;
 }
@@ -4681,6 +4769,7 @@ void MainWindow::OnMenuRecentFile() {
 }
 
 void MainWindow::OnStartGame() {
+    pause_after_state = false;
     PreventOSSleep();
 
     QtCommon::emu_thread->SetRunning(true);
@@ -4709,11 +4798,25 @@ void MainWindow::OnRestartGame() {
 }
 
 void MainWindow::OnPauseGame() {
+    if (state_busy) {
+        // The save or the load holds the machine, and a pause would wait for it on this thread.
+        pause_after_state = true;
+        return;
+    }
     QtCommon::emu_thread->SetRunning(false);
     play_time_manager->Stop();
     UpdateMenuState();
     AllowOSSleep();
     Common::FeralGamemode::Stop();
+}
+
+void MainWindow::PauseAutomatically() {
+    if (state_busy) {
+        auto_pause_after_state = true;
+        return;
+    }
+    auto_paused = true;
+    OnPauseGame();
 }
 
 void MainWindow::OnPauseContinueGame() {
@@ -4766,6 +4869,14 @@ bool MainWindow::ConfirmShutdownGame() {
 
 void MainWindow::OnLoadComplete() {
     loading_screen->OnLoadComplete();
+
+    // The game's slots share one store of guest memory. Its index is built while the game runs,
+    // so that the first save does not build it while the game stands still. The pre-fill of the
+    // store runs on its own schedule from now on.
+    if (const std::filesystem::path folder = StateSlotFolder(1); !folder.empty()) {
+        Common::SaveState::PrepareMemoryStoreLater(folder.parent_path());
+        QtCommon::system->SaveStates().Prefill().Start(folder.parent_path());
+    }
 
     if (RunningUnderGamescope()) {
         return;
@@ -7215,6 +7326,213 @@ void MainWindow::OnCaptureScreenshot() {
     }
 #endif
     render_window->CaptureScreenshot(filename);
+}
+
+namespace {
+
+/// Where the save states of the Emulation menu go: a folder for each game, then one for each
+/// slot. The slots of a game share the store of guest memory next to the slot folders.
+std::filesystem::path SaveStateSlotRoot() {
+    return Common::FS::GetEdenPath(Common::FS::EdenPath::CacheDir) / "savestate" / "slots";
+}
+
+} // namespace
+
+std::filesystem::path MainWindow::StateSlotFolder(int slot) const {
+    // A game that starts or ends has no process: then no slot has a folder.
+    if (QtCommon::system->ApplicationProcess() == nullptr) {
+        return {};
+    }
+    return SaveStateActions::SlotFolder(SaveStateSlotRoot(),
+                                        QtCommon::system->GetApplicationProcessProgramID(), slot);
+}
+
+void MainWindow::UpdateStateSlotTexts() {
+    for (int slot = 1; slot <= SaveStateActions::SLOT_COUNT; ++slot) {
+        QString text = tr("Slot &%1").arg(slot);
+        if (const std::filesystem::path folder = StateSlotFolder(slot); !folder.empty()) {
+            if (Core::SaveState::HasStateFiles(folder)) {
+                const QFileInfo saved{QString::fromStdString(
+                    Common::FS::PathToUTF8String(Core::SaveState::StateFilesIn(folder).kernel))};
+                text = tr("Slot &%1 (saved %2)")
+                           .arg(slot)
+                           .arg(QLocale().toString(saved.lastModified(), QLocale::ShortFormat));
+            } else {
+                text = tr("Slot &%1 (empty)").arg(slot);
+            }
+        }
+        save_state_actions[slot - 1]->setText(text);
+        load_state_actions[slot - 1]->setText(text);
+    }
+}
+
+void MainWindow::ShowStateToast(Spotlight::StateToast::Tone tone, const QString& text,
+                                int milliseconds) {
+    if (state_toast != nullptr && render_window != nullptr && render_window->isVisible()) {
+        state_toast->ShowText(render_window, tone, text, milliseconds);
+    }
+}
+
+void MainWindow::StartStateAction(int slot, bool save) {
+    using SaveStateActions::Start;
+    using Tone = Spotlight::StateToast::Tone;
+    const std::filesystem::path folder = StateSlotFolder(slot);
+    const bool running = emulation_running && QtCommon::emu_thread != nullptr &&
+                         QtCommon::emu_thread->IsRunning() && !folder.empty();
+    const QString place = QString::fromStdString(Common::FS::PathToUTF8String(folder));
+    if (!save) {
+        const Start start =
+            SaveStateActions::ForLoad(running, state_busy, Core::SaveState::HasStateFiles(folder));
+        if (start == Start::Empty) {
+            const QString text = tr("Slot %1 is empty").arg(slot);
+            ShowStateToast(Tone::Refused, text, 4000);
+            statusBar()->showMessage(text, 6000);
+        }
+        if (start != Start::Run) {
+            return;
+        }
+    } else {
+        if (!SaveStateActions::Ready(running, state_busy)) {
+            return;
+        }
+        // When the free space cannot be read, the save runs, and a write that fails is refused.
+        std::error_code ec;
+        std::filesystem::create_directories(folder, ec);
+        const std::filesystem::space_info space = std::filesystem::space(folder, ec);
+        const u64 free_bytes = ec ? std::numeric_limits<u64>::max() : space.available;
+        if (SaveStateActions::ForSave(running, state_busy, free_bytes) == Start::NoDisk) {
+            ShowStateToast(Tone::Refused, tr("Slot %1 not saved: not enough disk space").arg(slot),
+                           4000);
+            statusBar()->showMessage(
+                tr("Slot %1 was not saved: only %2 GiB free at %3. A save needs %4 GiB.")
+                    .arg(slot)
+                    .arg(static_cast<double>(free_bytes) / (1 << 30), 0, 'f', 1)
+                    .arg(place)
+                    .arg(SaveStateActions::SAVE_FREE_BYTES >> 30),
+                15000);
+            return;
+        }
+    }
+    state_busy = true;
+    UpdateMenuState();
+    ShowStateToast(Tone::Working,
+                   save ? tr("Saving slot %1").arg(slot) : tr("Loading slot %1").arg(slot), 0);
+    state_progress = std::make_shared<Common::SaveState::Progress>();
+    if (state_toast != nullptr) {
+        state_toast->SetProgress(0);
+    }
+    state_progress_timer.start();
+
+    state_watcher.setFuture(QtConcurrent::run([slot, save, folder, place,
+                                               progress = state_progress] {
+        using Kind = Core::SaveState::Refusal::Kind;
+        // The game must reach a point where its GPU work is done and each service loop waits.
+        // The stop tries again until then, for at most PlayerStopTime.
+        const Core::SaveState::StopOptions stop{.timeout = Core::SaveState::PlayerStopTime};
+        const QString failed = save ? tr("Slot %1 was not saved: %2").arg(slot)
+                                    : tr("Slot %1 was not loaded: %2").arg(slot);
+        StateActionResult result;
+        result.mark = save ? tr("Slot %1 not saved").arg(slot) : tr("Slot %1 not loaded").arg(slot);
+        // Instances of Lichii running the same game share the slot folders.
+        std::error_code ec;
+        std::filesystem::create_directories(folder, ec);
+        QLockFile slot_lock{QString::fromStdString(Common::FS::PathToUTF8String(folder / "lock"))};
+        slot_lock.setStaleLockTime(0);
+        if (!slot_lock.tryLock()) {
+            if (slot_lock.error() == QLockFile::LockFailedError) {
+                result.mark += tr(": the slot is in use");
+                result.message = failed.arg(
+                    tr("another Lichii instance is using this slot. Try again."));
+            } else {
+                result.mark += tr(": the folder cannot be used");
+                result.message = failed.arg(tr("Lichii cannot write to %1.").arg(place));
+            }
+            return result;
+        }
+        try {
+            if (save) {
+                const auto report = Core::SaveState::SaveStateFiles(*QtCommon::system, folder, stop,
+                                                                    progress.get());
+                // What this save wrote: the slot's own files and the new pages of the store.
+                // The state is in place now, so a report field that is not there is no error.
+                const auto memory = report.value("memory", nlohmann::json::object());
+                const double written_mib =
+                    report.value("files_mib", 0.0) + memory.value("added_mib", 0.0);
+                result = {.done = true,
+                          .mark = tr("Slot %1 saved").arg(slot),
+                          .message = tr("Slot %1 saved in %2 s (%3 GiB written).")
+                                         .arg(slot)
+                                         .arg(report.value("ms", 0.0) / 1000.0, 0, 'f', 1)
+                                         .arg(written_mib / 1024.0, 0, 'f', 1)};
+            } else {
+                const auto report = Core::SaveState::LoadStateFiles(*QtCommon::system, folder, stop,
+                                                                    progress.get());
+                result = {.done = true,
+                          .mark = tr("Slot %1 loaded").arg(slot),
+                          .message = tr("Slot %1 loaded in %2 s.")
+                                         .arg(slot)
+                                         .arg(report.value("ms", 0.0) / 1000.0, 0, 'f', 1)};
+            }
+        } catch (const Core::SaveState::Refusal& refusal) {
+            LOG_WARNING(Frontend, "Save state {} of slot {}: {}", save ? "save" : "load", slot,
+                        refusal.what());
+            const QString reason = QString::fromUtf8(refusal.what());
+            switch (refusal.kind) {
+            case Kind::Busy:
+                result.mark += tr(": try again");
+                result.message =
+                    failed.arg(tr("the game could not be stopped in time. Try again."));
+                break;
+            case Kind::Changed:
+                result.mark += tr(": incompatible state");
+                result.message = failed.arg(
+                    tr("the state does not match the running game (%1). Load it during "
+                       "gameplay with the same Lichii build that saved it.")
+                        .arg(reason));
+                break;
+            case Kind::Moment:
+                result.mark += tr(": try again later");
+                result.message =
+                    save ? failed.arg(tr("%1. Try again later. The slot is unchanged.").arg(reason))
+                         : failed.arg(tr("%1. Try again later.").arg(reason));
+                break;
+            case Kind::Storage:
+                result.mark += save ? tr(": the file could not be written")
+                                    : tr(": the file could not be read");
+                result.message = failed.arg(
+                    (save ? tr("it could not be written to %1. Check the free space on that disk.")
+                          : tr("its files in %1 could not be read."))
+                        .arg(place));
+                break;
+            }
+        } catch (const std::exception& error) {
+            LOG_WARNING(Frontend, "Save state {} of slot {}: {}", save ? "save" : "load", slot,
+                        error.what());
+            result.message = failed.arg(QString::fromUtf8(error.what()));
+        }
+        return result;
+    }));
+}
+
+void MainWindow::OnStateActionDone() {
+    if (!state_busy) {
+        return; // a stop took the result already
+    }
+    const StateActionResult result = state_watcher.result();
+    state_busy = false;
+    state_progress_timer.stop();
+    state_progress.reset();
+    ShowStateToast(result.done ? Spotlight::StateToast::Tone::Done
+                               : Spotlight::StateToast::Tone::Refused,
+                   result.mark, 4000);
+    statusBar()->showMessage(result.message, 15000);
+    UpdateMenuState();
+    const bool pause = std::exchange(pause_after_state, false);
+    const bool auto_pause = std::exchange(auto_pause_after_state, false);
+    if ((pause || auto_pause) && emulation_running && QtCommon::emu_thread != nullptr) {
+        auto_paused = !pause; // the player's pause is not one that Lichii ends itself
+        OnPauseGame();
+    }
 }
 
 void MainWindow::OnReportBug() {
