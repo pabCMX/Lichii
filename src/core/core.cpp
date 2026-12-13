@@ -80,6 +80,7 @@
 #include "core/hle/service/glue/glue_manager.h"
 #include "core/hle/service/glue/time/static.h"
 #include "core/hle/service/glue/time/time_zone_binary.h"
+#include "core/hle/service/kernel_helpers.h"
 #include "core/hle/service/psc/time/static.h"
 #include "core/hle/service/psc/time/steady_clock.h"
 #include "core/hle/service/psc/time/system_clock.h"
@@ -100,6 +101,7 @@
 #include "core/memory/cheat_engine.h"
 #include "core/perf_stats.h"
 #include "core/reporter.h"
+#include "core/savestate/manager.h"
 #include "core/tools/freezer.h"
 #include "core/tools/renderdoc.h"
 #include "hid_core/hid_core.h"
@@ -288,7 +290,8 @@ struct System::Impl {
                                ? Reporter::FSAccessLogPolicy::Disabled
                                : Reporter::FSAccessLogPolicy::Disk},
           applet_manager{system}, frontend_applets{system},
-          profile_manager{std::make_shared<Service::Account::ProfileManager>(profile_storage)} {}
+          profile_manager{std::make_shared<Service::Account::ProfileManager>(profile_storage)},
+          savestates{system} {}
 
     u64 program_id;
 
@@ -513,11 +516,15 @@ struct System::Impl {
             return SystemResultStatus::ErrorMemoryAllocation;
         }
         Kernel::Nx2ThreadStats::ReadSwitch();
+        // A save of the last game moved guest time on by its stop (StopPoint::Release). Core
+        // timing lives as long as the emulator, so a new game's clock starts again with no offset.
+        core_timing.SetGuestTimeOffset(std::chrono::nanoseconds{0});
 #if defined(ARCHITECTURE_x86_64)
         core_timing.ConfigureInlineCntpct(!Kernel::Nx2ThreadStats::g_enabled &&
                                          !system.DebuggerEnabled());
 #endif
         Service::FileSystem::ReadTraceScope::ReadSwitch();
+        Service::KernelHelpers::ResetDebugEventNames();
         if (const auto result = kernel.Initialize(); result.IsFailure()) {
             LOG_CRITICAL(Core, "Failed to initialize guest kernel: {:#x}", result.raw);
             NoteMemoryFailure();
@@ -839,6 +846,7 @@ struct System::Impl {
             room_member->SendGameInfo(game_info);
         }
         VideoCore::Nx2Debug::BeginSession();
+        savestates.Start();
         debug_service = Nx2Debug::MaybeStartService(system, name, params.program_id);
         Nx2Sampler::StartFromEnvironment();
         Network::LogSelectedNetworkInterface();
@@ -856,6 +864,7 @@ struct System::Impl {
         Nx2Debug::SessionUse::BeginTeardown();
         VideoCore::Nx2Debug::EndSession();
         debug_service.reset();
+        savestates.Stop();
         SetShuttingDown(true);
         Common::ADPF::Shutdown();
 
@@ -1073,6 +1082,8 @@ struct System::Impl {
     bool exit_locked : 1 = false;
     bool exit_requested : 1 = false;
     bool nvdec_active : 1 = false;
+    /// Save states. Service loops use its gate from the start of the services to their end.
+    SaveState::Manager savestates;
     /// EDEN_NX2_DEBUG_SERVER; the last member, so it stops before anything it reads goes away.
     std::unique_ptr<Nx2Debug::Service> debug_service;
 
@@ -1143,6 +1154,14 @@ void System::DetachDebugger() {
     if (impl->debugger) {
         impl->debugger->NotifyShutdown();
     }
+}
+
+SaveState::Manager& System::SaveStates() {
+    return impl->savestates;
+}
+
+std::unique_lock<std::mutex> System::LockRunState() {
+    return std::unique_lock<std::mutex>{impl->suspend_guard};
 }
 
 std::unique_lock<std::mutex> System::StallApplication() {

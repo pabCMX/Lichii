@@ -103,10 +103,14 @@ void CpuManager::HandleInterrupt(Kernel::KernelCore& kernel) {
 ///                             MultiCore                                   ///
 ///////////////////////////////////////////////////////////////////////////////
 
-void CpuManager::MultiCoreRunGuestThread(Kernel::KernelCore& kernel) {
+void CpuManager::MultiCoreRunGuestThread(Kernel::KernelCore& kernel,
+                                         const std::function<void()>& after_start) {
     // Similar to UserModeThreadStarter in HOS
     auto* thread = Kernel::GetCurrentThreadPointer(kernel);
     kernel.CurrentScheduler()->OnThreadStart(kernel);
+    if (after_start) {
+        after_start();
+    }
 
     while (true) {
         auto* physical_core = &kernel.CurrentPhysicalCore();

@@ -70,6 +70,14 @@ public:
     std::function<void()> GetGuestThreadFunc(Kernel::KernelCore& kernel) {
         return [this, &kernel] { GuestThreadFunction(kernel); };
     }
+    /// The start of a thread that a save state gave a new host stack: as a new thread, and
+    /// `after_start` runs one time on the thread before it goes on in guest code.
+    std::function<void()> GetRebuiltGuestThreadFunc(Kernel::KernelCore& kernel,
+                                                    std::function<void()> after_start) {
+        return [this, &kernel, after_start = std::move(after_start)] {
+            MultiCoreRunGuestThread(kernel, after_start);
+        };
+    }
     std::function<void()> GetIdleThreadStartFunc(Kernel::KernelCore& kernel) {
         return [this, &kernel] { IdleThreadFunction(kernel); };
     }
@@ -88,7 +96,9 @@ private:
     void IdleThreadFunction(Kernel::KernelCore& kernel);
     void ShutdownThreadFunction(Kernel::KernelCore& kernel);
 
-    void MultiCoreRunGuestThread(Kernel::KernelCore& kernel);
+    /// after_start: see GetRebuiltGuestThreadFunc.
+    void MultiCoreRunGuestThread(Kernel::KernelCore& kernel,
+                                 const std::function<void()>& after_start = {});
     void MultiCoreRunIdleThread(Kernel::KernelCore& kernel);
 
     void SingleCoreRunGuestThread(Kernel::KernelCore& kernel);
