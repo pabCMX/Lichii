@@ -64,9 +64,12 @@ public:
     void UpdateBaseTime(s64 time);
 
 private:
+    /// The game's view of the clocks. The address comes from the kernel object at each use: a
+    /// save state of another boot has the memory at another place.
+    SharedMemoryStruct* Shared();
+
     Core::System& m_system;
     Kernel::KSharedMemory& m_k_shared_memory;
-    SharedMemoryStruct* m_shared_memory_ptr;
 };
 
 } // namespace Service::PSC::Time

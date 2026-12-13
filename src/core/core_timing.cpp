@@ -104,7 +104,8 @@ static u32 ReadCntpctMode() {
 void CoreTiming::ConfigureInlineCntpct(bool supported) {
     const char* value = std::getenv("EDEN_NX2_JIT_INLINE_CNTPCT");
     const bool enabled = (value == nullptr || value[0] != '0') && supported && is_multicore &&
-                         Common::g_wall_clock.IsNative();
+                         Common::g_wall_clock.IsNative() &&
+                         guest_time_offset_ns.load(std::memory_order_relaxed) == 0;
     inline_cntpct_mode.store(enabled ? ReadCntpctMode() : InlineCntpctDisabled,
                              std::memory_order_relaxed);
     if (enabled) {
@@ -113,8 +114,12 @@ void CoreTiming::ConfigureInlineCntpct(bool supported) {
 }
 
 void CoreTiming::RefreshInlineCntpct() {
-    if (InlineCntpctMode()) {
-        inline_cntpct_mode.store(ReadCntpctMode(), std::memory_order_relaxed);
+    // Never over the disabled mode: SetGuestTimeOffset stores it from the thread of a save
+    // state while the settings change on another.
+    const u32 wanted = ReadCntpctMode();
+    u32 mode = inline_cntpct_mode.load(std::memory_order_relaxed);
+    while (mode != InlineCntpctDisabled &&
+           !inline_cntpct_mode.compare_exchange_weak(mode, wanted, std::memory_order_relaxed)) {
     }
 }
 
@@ -328,6 +333,44 @@ bool CoreTiming::HasPendingEvents() const {
     return !(wait_set && event_queue.empty());
 }
 
+std::vector<CoreTiming::PendingEvent> CoreTiming::ListPendingEvents() const {
+    std::vector<PendingEvent> pending;
+    {
+        std::scoped_lock lock{basic_lock};
+        for (const Event& queued : event_queue) {
+            if (const auto type = queued.type.lock()) {
+                pending.push_back({.name = type->name,
+                                  .time_ns = queued.time,
+                                  .reschedule_ns = queued.reschedule_time,
+                                  .fifo_order = queued.fifo_order,
+                                  .type = type});
+            }
+        }
+    }
+    std::sort(pending.begin(), pending.end(), [](const PendingEvent& a, const PendingEvent& b) {
+        return std::tie(a.time_ns, a.fifo_order) < std::tie(b.time_ns, b.fifo_order);
+    });
+    return pending;
+}
+
+void CoreTiming::SetPendingEvents(const std::vector<PendingEvent>& events) {
+    {
+        std::scoped_lock lock{basic_lock};
+        event_queue.clear();
+        for (const PendingEvent& pending : events) {
+            if (!pending.type) {
+                continue;
+            }
+            auto handle{event_queue.emplace(Event{pending.time_ns, pending.fifo_order,
+                                                  pending.type, pending.reschedule_ns,
+                                                  pending.type.get()})};
+            (*handle).handle = handle;
+            event_fifo_id = (std::max)(event_fifo_id, pending.fifo_order + 1);
+        }
+    }
+    event.Set();
+}
+
 void CoreTiming::ScheduleEvent(std::chrono::nanoseconds ns_into_future,
                                const std::shared_ptr<EventType>& event_type, bool absolute_time) {
     {
@@ -468,6 +511,24 @@ void CoreTiming::ResetTicks() {
     downcount = MAX_SLICE_LENGTH;
 }
 
+void CoreTiming::SetGuestTimeOffset(std::chrono::nanoseconds offset) {
+    guest_time_offset_ns.store(offset.count(), std::memory_order_relaxed);
+#if defined(ARCHITECTURE_x86_64)
+    // Blocks that the JIT made already read the mode at each counter read, so they take the
+    // callback from here on.
+    if (offset.count() != 0) {
+        inline_cntpct_mode.store(InlineCntpctDisabled, std::memory_order_relaxed);
+    }
+#endif
+}
+
+/// offset_ns as ticks of a clock of `frequency` Hz, with no overflow for long offsets.
+static s64 OffsetTicks(s64 offset_ns, u64 frequency) {
+    constexpr s64 second = 1'000'000'000;
+    return offset_ns / second * static_cast<s64>(frequency) +
+           offset_ns % second * static_cast<s64>(frequency) / second;
+}
+
 u64 CoreTiming::GetClockTicks() const {
     return GetClockTicksIn(std::chrono::nanoseconds{0});
 }
@@ -478,6 +539,10 @@ u64 CoreTiming::GetClockTicksIn(std::chrono::nanoseconds ahead) const {
         fres += Common::MultiplyAndDivide64(static_cast<u64>(ahead.count()),
                                             Common::g_wall_clock.GetGuestCNTFRQ(),
                                             1'000'000'000ULL);
+    }
+    if (const s64 offset = guest_time_offset_ns.load(std::memory_order_relaxed);
+        offset != 0 && is_multicore) {
+        fres -= static_cast<u64>(OffsetTicks(offset, Common::g_wall_clock.GetGuestCNTFRQ()));
     }
     Settings::CpuClock clock;
     bool sync_core_speed;
@@ -504,9 +569,12 @@ u64 CoreTiming::GetClockTicksIn(std::chrono::nanoseconds ahead) const {
 }
 
 u64 CoreTiming::GetGPUTicks() const {
-    return is_multicore
-        ? Common::g_wall_clock.GetGPUTick()
-        : Common::WallClock::CPUTickToGPUTick(cpu_ticks);
+    if (!is_multicore) {
+        return Common::WallClock::CPUTickToGPUTick(cpu_ticks);
+    }
+    const s64 offset = guest_time_offset_ns.load(std::memory_order_relaxed);
+    return static_cast<u64>(Common::g_wall_clock.GetGPUTick() -
+                            OffsetTicks(offset, Common::WallClock::GPUTickFreq));
 }
 
 std::optional<s64> CoreTiming::Advance() {
@@ -610,15 +678,23 @@ void CoreTiming::Reset() {
 /// @brief Returns current time in nanoseconds.
 std::chrono::nanoseconds CoreTiming::GetGlobalTimeNs() const noexcept {
     return is_multicore
-        ? Common::g_wall_clock.GetTimeNS()
+        ? Common::g_wall_clock.GetTimeNS() -
+              std::chrono::nanoseconds{guest_time_offset_ns.load(std::memory_order_relaxed)}
         : std::chrono::nanoseconds{Common::WallClock::CPUTickToNS(cpu_ticks)};
 }
 
 /// @brief Returns current time in microseconds.
 std::chrono::microseconds CoreTiming::GetGlobalTimeUs() const noexcept {
-    return is_multicore
+    if (!is_multicore) {
+        return std::chrono::microseconds{Common::WallClock::CPUTickToUS(cpu_ticks)};
+    }
+    // With no offset this is the clock's own conversion. The one from nanoseconds below can
+    // differ from it by 1 us.
+    const s64 offset = guest_time_offset_ns.load(std::memory_order_relaxed);
+    return offset == 0
         ? Common::g_wall_clock.GetTimeUS()
-        : std::chrono::microseconds{Common::WallClock::CPUTickToUS(cpu_ticks)};
+        : std::chrono::duration_cast<std::chrono::microseconds>(
+              Common::g_wall_clock.GetTimeNS() - std::chrono::nanoseconds{offset});
 }
 
 #ifdef _WIN32

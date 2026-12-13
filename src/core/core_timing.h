@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <boost/heap/fibonacci_heap.hpp>
 
@@ -97,6 +98,31 @@ public:
     /// Checks if there are any pending time events.
     bool HasPendingEvents() const;
 
+    /// Guest time is the host clock minus this offset: GetGlobalTimeNs, GetClockTicks and
+    /// GetGPUTicks. A save state load raises it, so that guest time goes on from the time of the
+    /// save. Change it only while the machine is stopped. Multicore timing only. The inline JIT
+    /// counter (EDEN_NX2_JIT_INLINE_CNTPCT=1) reads the host counter in generated code and knows
+    /// no offset: an offset other than zero turns it off, and guest code asks GetClockTicks.
+    void SetGuestTimeOffset(std::chrono::nanoseconds offset);
+    [[nodiscard]] std::chrono::nanoseconds GetGuestTimeOffset() const noexcept {
+        return std::chrono::nanoseconds{guest_time_offset_ns.load(std::memory_order_relaxed)};
+    }
+
+    /// One scheduled event, for the save state module.
+    struct PendingEvent {
+        std::string name;
+        s64 time_ns{};       ///< Global time (GetGlobalTimeNs) at which it is due
+        s64 reschedule_ns{}; ///< Period of a looping event, 0 for a one-shot event
+        u64 fifo_order{};
+        /// The event's type. A holder of the list keeps the type alive.
+        std::shared_ptr<EventType> type;
+    };
+    /// The scheduled events in due order. An event whose type is gone is left out.
+    [[nodiscard]] std::vector<PendingEvent> ListPendingEvents() const;
+    /// Replaces the scheduled events with a list that ListPendingEvents gave. Call it only
+    /// while core timing is paused. A save state load uses it.
+    void SetPendingEvents(const std::vector<PendingEvent>& events);
+
     /// Schedules an event in core timing
     void ScheduleEvent(std::chrono::nanoseconds ns_into_future,
                        const std::shared_ptr<EventType>& event_type, bool absolute_time = false);
@@ -179,6 +205,7 @@ public:
 #endif
     u64 event_fifo_id = 0;
     std::atomic<s64> pause_end_time{};
+    std::atomic<s64> guest_time_offset_ns{};
     /// Cycle timing
     u64 cpu_ticks{};
     s64 downcount{};
