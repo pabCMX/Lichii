@@ -9,6 +9,7 @@
 #include <atomic>
 #include <bit>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <source_location>
@@ -21,6 +22,10 @@
 #include "common/scratch_buffer.h"
 #include "common/thread_worker.h"
 #include "common/sparse_large_vector.h"
+
+namespace Core::SaveState {
+class HostCapture;
+}
 
 namespace Core {
 
@@ -60,6 +65,12 @@ public:
     /// Only while the host is short of RAM (Common::IsHostLowOnMemory).
     void HintCold(DAddr address, size_t size);
 
+    /// A save state: the device address allocator and the pages that KeepWrites keeps. The
+    /// mappings are not in it. A load puts them back with Unmap and Map (Maps), and it calls
+    /// ClearKeptPages before: Map writes a kept page into the memory that it maps.
+    void CaptureHostState(Core::SaveState::HostCapture& capture);
+    void ClearKeptPages();
+
     DAddr Allocate(size_t size);
     void AllocateFixed(DAddr start, size_t size);
     void Free(DAddr start, size_t size);
@@ -82,6 +93,26 @@ public:
     void TrackContinuity(DAddr address, VAddr virtual_address, size_t size, Asid asid) {
         std::scoped_lock lk(mapping_guard);
         TrackContinuityImpl(address, virtual_address, size, asid);
+    }
+
+    /// A mapping that is in force: what Map got, less what Unmap or a later Map took away. A
+    /// save state lists the mappings with it (the page tables answer per address only), to make
+    /// the device maps those of the save again at a load.
+    struct MapRecord {
+        DAddr address;
+        VAddr virtual_address;
+        size_t size;
+        size_t asid;
+        bool track;
+    };
+    [[nodiscard]] std::vector<MapRecord> Maps() {
+        std::scoped_lock lk(mapping_guard);
+        std::vector<MapRecord> records;
+        records.reserve(map_log.size());
+        for (const auto& [address, record] : map_log) {
+            records.push_back(record);
+        }
+        return records;
     }
 
     /// Changes whenever Map or Unmap ran: host pointers GetPointer returned before are only good
@@ -346,6 +377,9 @@ private:
     std::unique_ptr<CachedPages> cached_pages;
     Common::RangeMutex counter_guard;
     std::mutex mapping_guard;
+    /// The mappings in force, by device address (Maps). Needs mapping_guard.
+    std::map<DAddr, MapRecord> map_log;
+    void EraseMapLog(DAddr address, size_t size);
     std::atomic<u32> deferred_cached_updates{};
 
     /// Taken before mapping_guard. The pages KeepWrites keeps, by device page; null reads zero.
