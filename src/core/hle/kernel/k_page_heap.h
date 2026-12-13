@@ -14,6 +14,10 @@
 #include "core/hle/kernel/k_typed_address.h"
 #include "core/hle/kernel/memory_types.h"
 
+namespace Core::SaveState {
+class HostCapture;
+}
+
 namespace Kernel {
 
 class KPageHeap {
@@ -103,6 +107,16 @@ public:
         return GetBlockSize(index) / PageSize;
     }
 
+    /// How many of the block sizes have a bit map whose levels do not agree
+    /// (KPageBitmap::IsConsistent). 0 for a heap that is whole.
+    size_t CountInconsistentBitmaps() const {
+        size_t count = 0;
+        for (size_t i = 0; i < m_num_blocks; ++i) {
+            count += m_blocks[i].HasConsistentBitmap() ? 0 : 1;
+        }
+        return count;
+    }
+
 private:
     class Block {
     public:
@@ -122,6 +136,9 @@ private:
         }
         constexpr size_t GetNumFreeBlocks() const {
             return m_bitmap.GetNumBits();
+        }
+        bool HasConsistentBitmap() const {
+            return m_bitmap.IsConsistent();
         }
         constexpr size_t GetNumFreePages() const {
             return this->GetNumFreeBlocks() * this->GetNumPages();
@@ -178,6 +195,11 @@ private:
         }
 
     public:
+        template <typename F>
+        void ForEachHostMember(F&& each) {
+            m_bitmap.ForEachHostMember(each);
+        }
+
         static constexpr size_t CalculateManagementOverheadSize(size_t region_size,
                                                                 size_t cur_block_shift,
                                                                 size_t next_block_shift) {
@@ -215,6 +237,20 @@ private:
 
     static size_t CalculateManagementOverheadSize(size_t region_size, const size_t* block_shifts,
                                                   size_t num_block_shifts);
+
+public:
+    /// Gives the host-side state of this object to a save state
+    /// (core/savestate/kernel_capture.cpp).
+    void CaptureHostState(Core::SaveState::HostCapture& capture);
+    /// The members that belong to the host process (see KThread::ForEachHostMember): the bit
+    /// maps' pointers into the buffer of the bits, and that buffer's vector.
+    template <typename F>
+    void ForEachHostMember(F&& each) {
+        for (Block& block : m_blocks) {
+            block.ForEachHostMember(each);
+        }
+        each(std::addressof(m_management_data), sizeof(m_management_data));
+    }
 
 private:
     KPhysicalAddress m_heap_address{};

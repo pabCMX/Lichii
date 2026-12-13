@@ -3,11 +3,14 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bitset>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <string_view>
 #include <thread>
 #include "common/container/unordered_map.h"
 #include "common/container/unordered_set.h"
@@ -1118,6 +1121,13 @@ void KernelCore::RunServer(std::unique_ptr<Service::ServerManager>&& server_mana
     manager->LoopProcess();
 }
 
+void KernelCore::ForEachServerManager(const std::function<void(Service::ServerManager&)>& func) {
+    std::scoped_lock lk{impl->server_lock};
+    for (auto& manager : impl->server_managers) {
+        func(*manager);
+    }
+}
+
 u32 KernelCore::CreateNewObjectID() {
     return impl->next_object_id++;
 }
@@ -1177,12 +1187,21 @@ static std::jthread RunHostThreadFunc(KernelCore& kernel, KProcess* process, std
     });
 }
 
+/// The parameter of a service process, with its name (cut to the field's size). The name is
+/// what a log line or the save state stop point shows for the process.
+static Svc::CreateProcessParameter NamedProcessParameter(std::string_view name) {
+    Svc::CreateProcessParameter parameter{};
+    const size_t length = (std::min)(name.size(), parameter.name.size() - 1);
+    std::copy_n(name.begin(), length, parameter.name.begin());
+    return parameter;
+}
+
 std::jthread KernelCore::RunOnHostCoreProcess(std::string&& process_name,
                                               std::function<void()> func) {
     // Make a new process.
     KProcess* process = KProcess::Create(*this);
-    ASSERT(R_SUCCEEDED(
-        process->Initialize(*this, Svc::CreateProcessParameter{}, GetSystemResourceLimit(), false)));
+    ASSERT(R_SUCCEEDED(process->Initialize(*this, NamedProcessParameter(process_name),
+                                           GetSystemResourceLimit(), false)));
 
     // Ensure that we don't hold onto any extra references.
     SCOPE_EXIT {
@@ -1211,8 +1230,8 @@ void KernelCore::RunOnGuestCoreProcess(std::string&& process_name, std::function
 
     // Make a new process.
     KProcess* process = KProcess::Create(*this);
-    ASSERT(R_SUCCEEDED(
-        process->Initialize(*this, Svc::CreateProcessParameter{}, GetSystemResourceLimit(), false)));
+    ASSERT(R_SUCCEEDED(process->Initialize(*this, NamedProcessParameter(process_name),
+                                           GetSystemResourceLimit(), false)));
 
     // Ensure that we don't hold onto any extra references.
     SCOPE_EXIT {
@@ -1447,7 +1466,64 @@ struct KernelCore::SlabHeapContainer {
     KSlabHeap<KThread::LockWithPriorityInheritanceInfo> lock_info;
     KSlabHeap<KEventInfo> event_info;
     KSlabHeap<KDebug> debug;
+
+    /// Calls func with each heap.
+    void ForEach(const auto& func) {
+        func(client_session);
+        func(event);
+        func(port);
+        func(process);
+        func(resource_limit);
+        func(session);
+        func(light_session);
+        func(shared_memory);
+        func(shared_memory_info);
+        func(thread);
+        func(transfer_memory);
+        func(code_memory);
+        func(device_address_space);
+        func(page_buffer);
+        func(thread_local_page);
+        func(object_name);
+        func(session_request);
+        func(secure_system_resource);
+        func(lock_info);
+        func(event_info);
+        func(debug);
+    }
 };
+
+void KernelCore::ForEachSlabHeap(const std::function<void(const SlabHeapInfo&)>& func) const {
+    const auto& heaps = *slab_heap_container;
+    const auto report = [&func](const char* name, const auto& heap) {
+        func({.name = name,
+              .start = heap.GetSlabHeapAddress(),
+              .object_size = heap.GetObjectSize(),
+              .slot_count = heap.GetObjectSize() != 0 ? heap.GetSlabHeapSize() : 0,
+              .free_head = heap.GetFreeHead()});
+    };
+    report("KClientSession", heaps.client_session);
+    report("KEvent", heaps.event);
+    report("KPort", heaps.port);
+    report("KProcess", heaps.process);
+    report("KResourceLimit", heaps.resource_limit);
+    report("KSession", heaps.session);
+    report("KLightSession", heaps.light_session);
+    report("KSharedMemory", heaps.shared_memory);
+    report("KSharedMemoryInfo", heaps.shared_memory_info);
+    report("KThread", heaps.thread);
+    report("KTransferMemory", heaps.transfer_memory);
+    report("KCodeMemory", heaps.code_memory);
+    report("KDeviceAddressSpace", heaps.device_address_space);
+    report("KPageBuffer", heaps.page_buffer);
+    report("KThreadLocalPage", heaps.thread_local_page);
+    report("KObjectName", heaps.object_name);
+    report("KSessionRequest", heaps.session_request);
+    report("KSecureSystemResource", heaps.secure_system_resource);
+    report("KThread::LockWithPriorityInheritanceInfo", heaps.lock_info);
+    report("KEventInfo", heaps.event_info);
+    report("KDebug", heaps.debug);
+}
 
 template <typename T>
 KSlabHeap<T>& KernelCore::SlabHeap() {
@@ -1519,3 +1595,5 @@ template KSlabHeap<KEventInfo>& KernelCore::SlabHeap();
 template KSlabHeap<KDebug>& KernelCore::SlabHeap();
 
 } // namespace Kernel
+
+#include "core/savestate/kernel_core_capture.inc"

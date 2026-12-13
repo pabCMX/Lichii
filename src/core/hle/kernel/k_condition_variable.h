@@ -34,6 +34,12 @@ public:
     void Signal(u64 cv_key, s32 count);
     Result Wait(KProcessAddress addr, u64 key, u32 value, s64 timeout);
 
+    /// The queue object of a thread that waits on a condition variable of this process, in host
+    /// memory. For a save state that gives a thread a new host stack.
+    [[nodiscard]] std::unique_ptr<KThreadQueue> MakeWaitQueue(KernelCore& kernel);
+    /// The queue object of a thread that waits for a lock (WaitForAddress), in host memory.
+    [[nodiscard]] static std::unique_ptr<KThreadQueue> MakeLockWaitQueue(KernelCore& kernel);
+
 private:
     void SignalImpl(KernelCore& kernel, KThread* thread);
 

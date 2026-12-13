@@ -164,8 +164,12 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
             if (Nx2ThreadStats::TakeStackDump()) {
                 Nx2ThreadStats::DumpStacks(kernel, process);
             }
-            // Perform call.
-            Svc::Call(system, interface->GetSvcNumber());
+            // Perform call. The save state stop point reads which call the thread is in.
+            const u32 svc_number = interface->GetSvcNumber();
+            thread->SetCurrentSvcPlusOne(svc_number + 1);
+            Svc::Call(system, svc_number);
+            thread->SetCurrentSvcPlusOne(0);
+            thread->OnSvcExit(kernel);
             if (!m_is_single_core && !m_is_interrupted.load(std::memory_order_relaxed) &&
                 &kernel.CurrentPhysicalCore() == this) {
                 continue;

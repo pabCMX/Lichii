@@ -19,6 +19,10 @@ namespace Core {
 class System;
 }
 
+namespace Core::SaveState {
+class HostCapture;
+}
+
 namespace Kernel {
 
 class KPageGroup;
@@ -141,6 +145,18 @@ public:
         for (size_t i = 0; i < m_num_managers; i++) {
             KScopedLightLock lk(m_pool_locks[static_cast<size_t>(m_managers[i].GetPool())]);
             total += m_managers[i].GetFreeSize();
+        }
+        return total;
+    }
+
+    /// The bit maps of free pages whose levels do not agree, over all managers
+    /// (KPageHeap::CountInconsistentBitmaps). 0 for a kernel that is whole. A save state puts
+    /// it into its reports.
+    size_t CountInconsistentBitmaps() {
+        size_t total = 0;
+        for (size_t i = 0; i < m_num_managers; i++) {
+            KScopedLightLock lk(m_pool_locks[static_cast<size_t>(m_managers[i].GetPool())]);
+            total += m_managers[i].CountInconsistentBitmaps();
         }
         return total;
     }
@@ -330,6 +346,27 @@ private:
             }
         }
 
+        /// Gives the host-side state of this object to a save state
+        /// (core/savestate/kernel_capture.cpp).
+        void CaptureHostState(Core::SaveState::HostCapture& capture);
+        template <typename F>
+        void ForEachHostMember(F&& each) {
+            m_heap.ForEachHostMember(each);
+            each(std::addressof(m_page_reference_counts), sizeof(m_page_reference_counts));
+        }
+
+        /// The address of the management region, in the kernel's linear region. A save state
+        /// load from another boot puts this boot's address back with the second call.
+        KVirtualAddress GetManagementRegion() const {
+            return m_management_region;
+        }
+        size_t CountInconsistentBitmaps() const {
+            return m_heap.CountInconsistentBitmaps();
+        }
+        void SetManagementRegionAfterLoad(KVirtualAddress address) {
+            m_management_region = address;
+        }
+
     private:
         using RefCount = u16;
 
@@ -337,9 +374,29 @@ private:
         std::vector<RefCount> m_page_reference_counts;
         KVirtualAddress m_management_region{};
         Pool m_pool{};
+        /// The bytes between m_pool and the next pointer, as a member so that they are zero. As
+        /// padding they keep what the memory held before, and a save state load reads the word
+        /// as a host pointer when that is the upper half of an address.
+        [[maybe_unused]] u32 m_reserved{};
         Impl* m_next{};
         Impl* m_prev{};
     };
+
+public:
+    /// Gives the host-side state of this object to a save state
+    /// (core/savestate/kernel_capture.cpp).
+    void CaptureHostState(Core::SaveState::HostCapture& capture);
+    /// The members that belong to the host process (see KThread::ForEachHostMember): the two
+    /// references at the start of the object, and in each manager the bit maps' pointers and
+    /// the vectors of the bits and of the reference counts.
+    template <typename F>
+    void ForEachHostMember(F&& each) {
+        each(this, static_cast<size_t>(reinterpret_cast<const u8*>(std::addressof(m_pool_locks)) -
+                                       reinterpret_cast<const u8*>(this)));
+        for (Impl& manager : m_managers) {
+            manager.ForEachHostMember(each);
+        }
+    }
 
 private:
     friend class KMemoryManagerTestAccess;
@@ -385,6 +442,8 @@ private:
     size_t m_num_managers{};
     PoolArray<u64> m_optimized_process_ids{};
     PoolArray<bool> m_has_optimized_process{};
+    /// The bytes after the four flags, zero for the same reason as Impl::m_reserved.
+    [[maybe_unused]] u32 m_reserved{};
 };
 
 } // namespace Kernel

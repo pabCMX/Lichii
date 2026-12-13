@@ -39,6 +39,10 @@ namespace Service::SM {
 class ServiceManager;
 }
 
+namespace Core::SaveState {
+class HostCapture;
+}
+
 namespace Kernel {
 
 class KClientPort;
@@ -197,6 +201,30 @@ public:
 
     // Runs the given server manager until shutdown.
     void RunServer(std::unique_ptr<Service::ServerManager>&& server_manager);
+
+    /// Gives the host-side state of this object to a save state
+    /// (core/savestate/kernel_capture.cpp).
+    void CaptureHostState(Core::SaveState::HostCapture& capture);
+
+    /// The bit maps of free pages whose levels do not agree: the page heaps of the memory
+    /// manager, the kernel's dynamic pages and those of each process with its own system
+    /// resource. 0 for a kernel that is whole. A save state puts it into its reports.
+    [[nodiscard]] size_t CountInconsistentPageBitmaps();
+
+    /// Calls func for each running server manager.
+    void ForEachServerManager(const std::function<void(Service::ServerManager&)>& func);
+
+    /// One slab heap: the memory of all kernel objects of one class.
+    struct SlabHeapInfo {
+        const char* name;    ///< The class
+        uintptr_t start;     ///< Host address of slot 0
+        size_t object_size;  ///< Bytes of a slot
+        size_t slot_count;   ///< Slots in the heap
+        const void* free_head; ///< The first free slot. Each free slot starts with the next one
+    };
+    /// Calls func for each slab heap. For the save state pointer table. The machine must be
+    /// stopped: the free lists are read with no lock.
+    void ForEachSlabHeap(const std::function<void(const SlabHeapInfo&)>& func) const;
 
     /// Gets the current host_thread/guest_thread pointer.
     KThread* GetCurrentEmuThread() const;

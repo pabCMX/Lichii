@@ -177,6 +177,27 @@ public:
         return static_cast<s64>(offset);
     }
 
+    /// True when each level agrees with the level below it: a bit is set exactly when the
+    /// word that it stands for has a bit set. FindFreeBlock and SetBit assert that. A save
+    /// state checks a kernel with it.
+    bool IsConsistent() const {
+        for (s32 depth = 0; depth + 1 < static_cast<s32>(m_used_depths); ++depth) {
+            const size_t words = m_end_storages[depth] - m_bit_storages[depth];
+            const size_t below = m_end_storages[depth + 1] - m_bit_storages[depth + 1];
+            for (size_t index = 0; index < words; ++index) {
+                for (size_t bit = 0; bit < Common::BitSize<u64>(); ++bit) {
+                    const size_t at = index * Common::BitSize<u64>() + bit;
+                    const bool set = ((m_bit_storages[depth][index] >> bit) & 1) != 0;
+                    const bool has = at < below && m_bit_storages[depth + 1][at] != 0;
+                    if (set != has) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
     s64 FindFreeRange(size_t count) {
         // Check that it is possible to find a range.
         const u64* const storage_start = m_bit_storages[m_used_depths - 1];
@@ -335,6 +356,14 @@ public:
             overhead_bits += region_size;
         }
         return overhead_bits * sizeof(u64);
+    }
+
+    /// The members that belong to the host process (see KThread::ForEachHostMember): the
+    /// pointers of each level into the buffer of the bits.
+    template <typename F>
+    void ForEachHostMember(F&& each) {
+        each(m_bit_storages.data(), sizeof(m_bit_storages));
+        each(m_end_storages.data(), sizeof(m_end_storages));
     }
 
 private:

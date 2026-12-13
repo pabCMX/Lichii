@@ -34,6 +34,22 @@ public:
         }
     }
 
+    /// The member that belongs to the host process (see KThread::ForEachHostMember).
+    template <typename F>
+    void ForEachHostMember(F&& each) {
+        each(std::addressof(m_event_type), sizeof(m_event_type));
+    }
+    /// The core timing event of the timer, for a save state (HostCapture::Timer).
+    [[nodiscard]] const std::shared_ptr<Core::Timing::EventType>& TimerEvent() const {
+        return m_event_type;
+    }
+
+    /// The time of the next wake-up, a number on the guest clock. A save state takes it as
+    /// plain data after the raw copy of this object.
+    s64& WakeupTimeForSaveState() {
+        return m_wakeup_time;
+    }
+
 private:
     void EnableInterrupt(s64 wakeup_time);
     void DisableInterrupt();

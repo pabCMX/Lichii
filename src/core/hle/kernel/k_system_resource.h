@@ -110,12 +110,35 @@ public:
     size_t GetSize() const {
         return m_resource_size;
     }
+    /// The address of the secure memory, in the kernel's linear region.
+    KVirtualAddress GetResourceAddress() const {
+        return m_resource_address;
+    }
+    /// A save state load from another boot: the kernel's linear region is at another place in
+    /// each boot, and the address of the secure memory is the saving boot's. `offset` is this
+    /// boot's linear offset less that boot's. The memory is at one physical place in both.
+    void MoveResourceAddressAfterLoad(u64 offset) {
+        m_resource_address = GetInteger(m_resource_address) + offset;
+    }
     size_t GetUsedSize() const {
         return m_dynamic_page_manager.GetUsed() * PageSize;
     }
 
     const KDynamicPageManager& GetDynamicPageManager() const {
         return m_dynamic_page_manager;
+    }
+
+    /// A save state: the dynamic pages. They hold the memory blocks, block infos and
+    /// page table pages of the process that owns this resource, in host memory.
+    void CaptureHostState(Core::SaveState::HostCapture& capture) {
+        m_dynamic_page_manager.CaptureHostState(capture);
+        m_page_table_heap.CaptureHostState(capture);
+    }
+    /// The members that belong to the host process (see KThread::ForEachHostMember).
+    template <typename F>
+    void ForEachHostMember(F&& each) {
+        m_dynamic_page_manager.ForEachHostMember(each);
+        m_page_table_heap.ForEachHostMember(each);
     }
 
 public:

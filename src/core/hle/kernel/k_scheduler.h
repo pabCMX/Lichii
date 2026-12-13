@@ -23,6 +23,10 @@ namespace Core {
 class System;
 }
 
+namespace Core::SaveState {
+class HostCapture;
+}
+
 namespace Kernel {
 
 class KernelCore;
@@ -138,6 +142,11 @@ private:
     void RescheduleCurrentCoreImpl(KernelCore& kernel);
 
     u64 UpdateHighestPriorityThread(KernelCore& kernel, KThread* thread);
+
+public:
+    /// Gives the host-side state of this object to a save state
+    /// (core/savestate/kernel_capture.cpp).
+    void CaptureHostState(Core::SaveState::HostCapture& capture);
 
 private:
     friend class KScopedDisableDispatch;

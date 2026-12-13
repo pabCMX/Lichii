@@ -27,6 +27,10 @@ public:
     explicit KAddressArbiter(Core::System& system);
     ~KAddressArbiter();
 
+    /// The queue object of a thread that waits for an address of this arbiter, in host memory.
+    /// For a save state that gives a thread a new host stack.
+    [[nodiscard]] std::unique_ptr<KThreadQueue> MakeWaitQueue(KernelCore& kernel);
+
     Result SignalToAddress(uint64_t addr, Svc::SignalType type, s32 value, s32 count) {
         switch (type) {
         case Svc::SignalType::Signal:

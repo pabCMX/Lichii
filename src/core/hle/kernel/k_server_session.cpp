@@ -1426,6 +1426,21 @@ Result KServerSession::OnRequest(KernelCore& kernel, KSessionRequest* request) {
     return GetCurrentThread(kernel).GetWaitResult();
 }
 
+KSessionRequest* KServerSession::FindSyncRequest(const KThread* thread) {
+    const auto is_it = [thread](const KSessionRequest& request) {
+        return request.GetThread() == thread && request.GetEvent() == nullptr;
+    };
+    if (m_current_request != nullptr && is_it(*m_current_request)) {
+        return m_current_request;
+    }
+    for (KSessionRequest& request : m_request_list) {
+        if (is_it(request)) {
+            return std::addressof(request);
+        }
+    }
+    return nullptr;
+}
+
 bool KServerSession::IsSignaled(KernelCore& kernel) const {
     ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
 

@@ -266,6 +266,19 @@ namespace Kernel {
         R_SUCCEED();
     }
 
+    std::unique_ptr<KThreadQueue> KThread::MakeSleepWaitQueue(KernelCore& kernel) {
+        auto queue = std::make_unique<ThreadQueueImplForKThreadSleep>(kernel);
+        queue->SetHardwareTimer(std::addressof(kernel.HardwareTimer()));
+        return queue;
+    }
+
+    void KThread::RebuildHostContext(std::function<void()>&& entry, KThreadQueue* wait_queue) {
+        m_host_context = std::make_shared<Common::Fiber>(std::move(entry));
+        if (wait_queue != nullptr) {
+            m_wait_queue = wait_queue;
+        }
+    }
+
     Result KThread::InitializeThread(KernelCore& kernel, KThread* thread, KThreadFunction func, uintptr_t arg,
                                      KProcessAddress user_stack_top, s32 prio, s32 core,
                                      KProcess* owner, ThreadType type,
@@ -789,6 +802,20 @@ namespace Kernel {
 
         // Update our state.
         this->UpdateState(kernel);
+    }
+
+    void KThread::SetSuspendAtSvcExit(KernelCore& kernel, bool armed) {
+        KScopedSchedulerLock sl{kernel};
+        m_suspend_at_svc_exit.store(armed, std::memory_order_relaxed);
+    }
+
+    void KThread::SuspendAtSvcExit(KernelCore& kernel) {
+        // Under the lock that SetSuspendAtSvcExit takes: once the stop point has disarmed the
+        // thread, it does not suspend itself after the stop point resumed it.
+        KScopedSchedulerLock sl{kernel};
+        if (m_suspend_at_svc_exit.exchange(false, std::memory_order_relaxed)) {
+            this->RequestSuspend(kernel, SuspendType::System);
+        }
     }
 
     void KThread::WaitCancel(KernelCore& kernel) {

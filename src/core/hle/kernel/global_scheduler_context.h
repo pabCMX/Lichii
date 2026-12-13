@@ -15,6 +15,10 @@
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/svc_types.h"
 
+namespace Core::SaveState {
+class HostCapture;
+}
+
 namespace Kernel {
 
 class KernelCore;
@@ -54,6 +58,10 @@ public:
     void UnregisterDummyThreadForWakeup(KThread* thread) noexcept;
     void RegisterDummyThreadForWakeup(KThread* thread) noexcept;
     void WakeupWaitingDummyThreads(KernelCore& kernel) noexcept;
+
+    /// Gives the host-side state of this object to a save state
+    /// (core/savestate/kernel_capture.cpp).
+    void CaptureHostState(Core::SaveState::HostCapture& capture);
 
 private:
     friend class KScopedSchedulerLock;

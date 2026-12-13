@@ -6,6 +6,7 @@
 #include "core/hle/kernel/k_event.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_resource_limit.h"
+#include "core/hle/service/kernel_helpers.h"
 
 namespace Kernel {
 
@@ -31,12 +32,16 @@ void KEvent::Initialize(KernelCore& kernel, KProcess* owner) {
         m_owner->Open(kernel);
     }
 
+    m_serial = s_last_serial.fetch_add(1, std::memory_order_relaxed) + 1;
+
     // Mark initialized.
     m_initialized = true;
 }
 
 void KEvent::Finalize(KernelCore& kernel) {
     m_signal_callback = nullptr;
+    // The slot can become another event: the name of this one must not stay with it.
+    Service::KernelHelpers::ClearDebugEventName(std::addressof(m_readable_event));
     KAutoObjectWithSlabHeapAndContainer<KEvent, KAutoObjectWithList>::Finalize(kernel);
 }
 

@@ -3,6 +3,8 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <memory>
+
 #include "common/assert.h"
 #include "common/common_types.h"
 #include "common/scratch_buffer.h"
@@ -59,6 +61,10 @@ public:
         KThreadQueue::CancelWait(kernel, waiting_thread, wait_result, cancel_timer_task);
     }
 
+    std::span<KSynchronizationObject* const> Objects() const {
+        return {m_objects, static_cast<size_t>(m_count)};
+    }
+
 private:
     KSynchronizationObject** m_objects;
     KSynchronizationObject::ThreadListNode* m_nodes;
@@ -66,6 +72,34 @@ private:
 };
 
 } // namespace
+
+std::span<KSynchronizationObject* const> KSynchronizationObject::ObjectsOfWait(
+    const KThreadQueue* queue) {
+    return static_cast<const ThreadQueueImplForKSynchronizationObjectWait*>(queue)->Objects();
+}
+
+KSynchronizationObject::RebuiltWait KSynchronizationObject::MakeWait(
+    KernelCore& kernel, KThread* thread, KSynchronizationObject** objects, s32 num_objects) {
+    RebuiltWait wait;
+    wait.nodes = std::make_unique<ThreadListNode[]>(static_cast<size_t>(num_objects));
+    for (s32 i = 0; i < num_objects; ++i) {
+        wait.nodes[static_cast<size_t>(i)].thread = thread;
+    }
+    auto queue = std::make_unique<ThreadQueueImplForKSynchronizationObjectWait>(
+        kernel, objects, wait.nodes.get(), num_objects);
+    queue->SetHardwareTimer(std::addressof(kernel.HardwareTimer()));
+    wait.queue = std::move(queue);
+    return wait;
+}
+
+void KSynchronizationObject::LinkWaiters(std::span<ThreadListNode* const> nodes) {
+    m_thread_list_head = nullptr;
+    m_thread_list_tail = nullptr;
+    for (ThreadListNode* const node : nodes) {
+        node->next = nullptr;
+        this->LinkNode(node);
+    }
+}
 
 void KSynchronizationObject::Finalize(KernelCore& kernel) {
     this->OnFinalizeSynchronizationObject();

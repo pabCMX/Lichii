@@ -21,6 +21,11 @@ public:
 
     static void AddTask(KernelCore& kernel, WorkerType type, KWorkerTask* task);
 
+    /// True when every queued task (a thread or process exit) is done.
+    [[nodiscard]] bool IsIdle() const {
+        return m_waiting_thread.IsIdle();
+    }
+
 private:
     void AddTask(KernelCore& kernel, KWorkerTask* task);
 

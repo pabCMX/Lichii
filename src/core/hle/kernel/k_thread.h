@@ -300,6 +300,65 @@ public:
         m_last_scheduled_tick = tick;
     }
 
+    /// The members that own host resources: the fiber and two vectors. A load from a file
+    /// writes the bytes of the saving boot over a thread that the file does not have: before
+    /// that, DetachHostState releases these members of the live thread
+    /// (core/savestate/kernel_capture.cpp).
+    void DetachHostState();
+    /// For a thread whose bytes come from a save state of another boot, at a slot where this
+    /// boot has no thread: makes every member of ForEachHostMember new, over bytes that no
+    /// destructor may see. The thread has no host stack after it.
+    void MakeHostMembers();
+    /// Calls each(place, size) for each member that belongs to the host process: a container
+    /// or a smart pointer. A save state from another boot puts that boot's bytes over the
+    /// object and then needs this boot's bytes of these members back
+    /// (core/savestate/kernel_image.cpp).
+    template <typename F>
+    void ForEachHostMember(F&& each) {
+        each(std::addressof(m_host_context), sizeof(m_host_context));
+        each(std::addressof(m_pending_started_threads), sizeof(m_pending_started_threads));
+        each(std::addressof(m_wait_objects_for_debugging), sizeof(m_wait_objects_for_debugging));
+        // The statistics of this boot, the context of the native CPU, and three locks of the
+        // host's own kind.
+        each(std::addressof(m_nx2_stats), sizeof(m_nx2_stats));
+        each(std::addressof(m_native_execution_parameters.native_context),
+             sizeof(m_native_execution_parameters.native_context));
+        each(std::addressof(m_context_guard), sizeof(m_context_guard));
+        each(std::addressof(m_dummy_thread_mutex), sizeof(m_dummy_thread_mutex));
+        each(std::addressof(m_dummy_thread_cv), sizeof(m_dummy_thread_cv));
+    }
+
+    /// The system call that the thread runs now, plus one. 0 while it runs guest code. The save
+    /// state stop point reads it: a thread in guest code, or one that waits in a system call,
+    /// is at rest.
+    u32 GetCurrentSvcPlusOne() const {
+        return m_current_svc_plus_one.load(std::memory_order_relaxed);
+    }
+
+    void SetCurrentSvcPlusOne(u32 value) {
+        m_current_svc_plus_one.store(value, std::memory_order_relaxed);
+    }
+
+    /// The save state stop point (StopPoint::FinishCalls) arms this for a suspended thread
+    /// that is inside a system call and does not wait, and then resumes it. The thread
+    /// suspends itself (SuspendType::System) when it leaves the call: OnSvcExit. The stop
+    /// point disarms it under the scheduler lock before it resumes the game.
+    void SetSuspendAtSvcExit(KernelCore& kernel, bool armed);
+    /// True while the threads that this thread started wait for their startup grace
+    /// (WaitForStartupThreads, at the end of its next service call).
+    [[nodiscard]] bool HasPendingStartedThreads() const {
+        return !m_pending_started_threads.empty();
+    }
+    [[nodiscard]] bool IsSuspendAtSvcExitArmed() const {
+        return m_suspend_at_svc_exit.load(std::memory_order_relaxed);
+    }
+    /// PhysicalCore::RunThread calls it when the thread has left a system call.
+    void OnSvcExit(KernelCore& kernel) {
+        if (m_suspend_at_svc_exit.load(std::memory_order_relaxed)) {
+            this->SuspendAtSvcExit(kernel);
+        }
+    }
+
     bool HasEnteredKernel() const {
         return m_entered_kernel.load(std::memory_order_acquire);
     }
@@ -657,6 +716,33 @@ public:
         m_wait_queue = nullptr;
     }
 
+    /// A save state load from another boot: the thread keeps its host stack, and it waits on
+    /// a queue that the loader made for the wait that it is in.
+    void SetWaitQueueAfterLoad(KThreadQueue* queue) {
+        m_wait_queue = queue;
+    }
+
+    /// The queue object of the wait that the thread is in, or null, for a save state load
+    /// that puts it back with SetWaitQueueAfterLoad.
+    [[nodiscard]] KThreadQueue* GetWaitQueueForLoad() {
+        return m_wait_queue;
+    }
+
+    /// The queue object of the wait that the thread is in, or null. It is on the host stack of
+    /// the thread. A save state stop reads it.
+    [[nodiscard]] const KThreadQueue* GetWaitQueue() const {
+        return m_wait_queue;
+    }
+
+    /// The queue object of a thread that sleeps (KThread::Sleep), in host memory. For a save
+    /// state that gives a thread a new host stack.
+    [[nodiscard]] static std::unique_ptr<KThreadQueue> MakeSleepWaitQueue(KernelCore& kernel);
+
+    /// Gives the thread a new host stack that starts at `entry`, and drops the old one with
+    /// everything on it. `wait_queue`, when not null, takes the place of the queue object that
+    /// was on the old stack. The thread must not run on a core.
+    void RebuildHostContext(std::function<void()>&& entry, KThreadQueue* wait_queue);
+
     void BeginWait(KernelCore& kernel, KThreadQueue* queue);
     void NotifyAvailable(KernelCore& kernel, KSynchronizationObject* signaled_object, Result wait_result);
     void EndWait(KernelCore& kernel, Result wait_result);
@@ -706,6 +792,7 @@ public:
     }
 
 private:
+    void SuspendAtSvcExit(KernelCore& kernel);
     KThread* RemoveWaiterByKey(KernelCore& kernel, bool* out_has_waiters, KProcessAddress key, bool is_kernel_address_key);
 
     static constexpr size_t PriorityInheritanceCountMax = 10;
@@ -917,6 +1004,8 @@ private:
     s64 m_last_scheduled_tick{};
     std::vector<KThread*> m_pending_started_threads;
     std::atomic<bool> m_entered_kernel{false};
+    std::atomic<u32> m_current_svc_plus_one{};
+    std::atomic<bool> m_suspend_at_svc_exit{};
     std::atomic<Nx2ThreadStats::Counters*> m_nx2_stats{};
     std::array<QueueEntry, Core::Hardware::NUM_CPU_CORES> m_per_core_priority_queue_entry{};
     KThreadQueue* m_wait_queue{};

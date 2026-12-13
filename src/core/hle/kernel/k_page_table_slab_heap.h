@@ -9,6 +9,10 @@
 #include "core/hle/kernel/k_typed_address.h"
 #include "core/hle/kernel/slab_helpers.h"
 
+namespace Core::SaveState {
+class HostCapture;
+}
+
 namespace Kernel {
 
 namespace impl {
@@ -34,6 +38,15 @@ public:
 
 public:
     KPageTableSlabHeap() = default;
+
+    /// The member that belongs to the host process (see KThread::ForEachHostMember).
+    template <typename F>
+    void ForEachHostMember(F&& each) {
+        each(std::addressof(m_ref_counts), sizeof(m_ref_counts));
+    }
+    /// Gives the host-side state of this object to a save state
+    /// (core/savestate/kernel_capture.cpp).
+    void CaptureHostState(Core::SaveState::HostCapture& capture);
 
     static constexpr size_t CalculateReferenceCountSize(size_t size) {
         return (size / PageSize) * sizeof(RefCount);
