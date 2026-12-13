@@ -10,6 +10,7 @@ add_library(qt_common STATIC
     gamemode.cpp
     gamemode.h
 
+    config/hotkey_migration.h
     config/uisettings.cpp
     config/uisettings.h
     config/qt_config.cpp
