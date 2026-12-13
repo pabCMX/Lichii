@@ -48,39 +48,42 @@ constexpr inline void WriteToLockFreeAtomicType(LockFreeAtomicType<T>* p, const 
 } // namespace
 
 SharedMemory::SharedMemory(Core::System& system)
-    : m_system{system}, m_k_shared_memory{m_system.Kernel().GetTimeSharedMem()},
-      m_shared_memory_ptr{reinterpret_cast<SharedMemoryStruct*>(m_k_shared_memory.GetPointer())} {
-    std::memset(m_shared_memory_ptr, 0, sizeof(*m_shared_memory_ptr));
+    : m_system{system}, m_k_shared_memory{m_system.Kernel().GetTimeSharedMem()} {
+    std::memset(Shared(), 0, sizeof(SharedMemoryStruct));
+}
+
+SharedMemoryStruct* SharedMemory::Shared() {
+    return reinterpret_cast<SharedMemoryStruct*>(m_k_shared_memory.GetPointer());
 }
 
 void SharedMemory::SetLocalSystemContext(const SystemClockContext& context) {
-    WriteToLockFreeAtomicType(&m_shared_memory_ptr->local_system_clock_contexts, context);
+    WriteToLockFreeAtomicType(&Shared()->local_system_clock_contexts, context);
 }
 
 void SharedMemory::SetNetworkSystemContext(const SystemClockContext& context) {
-    WriteToLockFreeAtomicType(&m_shared_memory_ptr->network_system_clock_contexts, context);
+    WriteToLockFreeAtomicType(&Shared()->network_system_clock_contexts, context);
 }
 
 void SharedMemory::SetSteadyClockTimePoint(ClockSourceId clock_source_id, s64 time_point) {
-    WriteToLockFreeAtomicType(&m_shared_memory_ptr->steady_time_points,
+    WriteToLockFreeAtomicType(&Shared()->steady_time_points,
                               {time_point, clock_source_id});
 }
 
 void SharedMemory::SetContinuousAdjustment(const ContinuousAdjustmentTimePoint& time_point) {
-    WriteToLockFreeAtomicType(&m_shared_memory_ptr->continuous_adjustment_time_points, time_point);
+    WriteToLockFreeAtomicType(&Shared()->continuous_adjustment_time_points, time_point);
 }
 
 void SharedMemory::SetAutomaticCorrection(bool automatic_correction) {
-    WriteToLockFreeAtomicType(&m_shared_memory_ptr->automatic_corrections, automatic_correction);
+    WriteToLockFreeAtomicType(&Shared()->automatic_corrections, automatic_correction);
 }
 
 void SharedMemory::UpdateBaseTime(s64 time) {
     SteadyClockTimePoint time_point{
-        ReadFromLockFreeAtomicType(&m_shared_memory_ptr->steady_time_points)};
+        ReadFromLockFreeAtomicType(&Shared()->steady_time_points)};
 
     time_point.time_point = time;
 
-    WriteToLockFreeAtomicType(&m_shared_memory_ptr->steady_time_points, time_point);
+    WriteToLockFreeAtomicType(&Shared()->steady_time_points, time_point);
 }
 
 } // namespace Service::PSC::Time

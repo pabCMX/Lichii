@@ -33,7 +33,9 @@ private:
     SystemClockCore& m_clock_core;
     bool m_can_write_clock;
     bool m_can_write_uninitialized_clock;
-    std::unique_ptr<OperationEvent> m_operation_event{};
+    std::unique_ptr<OperationEvent> m_operation_event;
+    /// The clock signals the event from the first request for it on.
+    bool m_operation_event_linked{};
 };
 
 } // namespace Service::PSC::Time

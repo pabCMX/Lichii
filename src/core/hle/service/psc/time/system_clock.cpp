@@ -15,6 +15,9 @@ SystemClock::SystemClock(Core::System& system_, SystemClockCore& clock_core, boo
     , m_clock_core{clock_core}
     , m_can_write_clock{can_write_clock}
     , m_can_write_uninitialized_clock{can_write_uninitialized_clock}
+    // Made with the session and not at the first request for it: a save state knows the event
+    // by the place of its context among the clock sessions.
+    , m_operation_event{std::make_unique<OperationEvent>(system_)}
 {
     // clang-format off
     static const FunctionInfo functions[] = {
@@ -74,11 +77,9 @@ Result SystemClock::GetOperationEventReadableHandle(
     OutCopyHandle<Kernel::KReadableEvent> out_event) {
     LOG_DEBUG(Service_Time, "called.");
 
-    if (!m_operation_event) {
-        m_operation_event = std::make_unique<OperationEvent>(system);
-        R_UNLESS(m_operation_event != nullptr, ResultFailed);
-
+    if (!m_operation_event_linked) {
         m_clock_core.LinkOperationEvent(*m_operation_event);
+        m_operation_event_linked = true;
     }
 
     *out_event = &m_operation_event->m_event->GetReadableEvent();
