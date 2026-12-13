@@ -159,6 +159,18 @@ Result AppletResource::GetSharedMemoryHandle(Kernel::KSharedMemory** out_handle,
     return ResultSuccess;
 }
 
+void AppletResource::RefreshSharedMemoryAddresses() {
+    for (size_t index = 0; index < shared_memory_holder.size(); ++index) {
+        auto& holder = shared_memory_holder[index];
+        const bool in_use = data[index].shared_memory_format != nullptr &&
+                            data[index].shared_memory_format == holder.GetAddress();
+        holder.RefreshAddress();
+        if (in_use) {
+            data[index].shared_memory_format = holder.GetAddress();
+        }
+    }
+}
+
 Result AppletResource::GetSharedMemoryFormat(SharedMemoryFormat** out_shared_memory_format,
                                              u64 aruid) {
     const u64 index = GetIndexFromAruid(aruid);

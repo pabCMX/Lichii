@@ -26,6 +26,9 @@ public:
 
     bool IsMapped();
     SharedMemoryFormat* GetAddress();
+    /// Takes the address from the kernel object again. A save state load from another boot
+    /// can put the memory of the object at another place in guest memory.
+    void RefreshAddress();
     Kernel::KSharedMemory* GetHandle();
 
     bool is_owner{};

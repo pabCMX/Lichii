@@ -99,6 +99,9 @@ private:
     /// Event handed out by StubReplyEvent, created on first use.
     Kernel::KEvent* stub_event{};
     std::unique_ptr<KernelHelpers::ServiceContext> stub_context;
+    /// The number of this object among the live objects of its service, taken at its start
+    /// (KernelHelpers::TakeLiveNumber). It names the context of the stub event.
+    u32 stub_number{};
 
 private:
     template <typename T>

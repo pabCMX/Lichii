@@ -103,6 +103,24 @@ public:
      */
     EdgeMatrix& GetEdgeMatrix();
 
+    /// The mix graph's edges, for a save state (EdgeMatrix::Edges).
+    [[nodiscard]] std::vector<bool>& Edges() {
+        return edge_matrix.Edges();
+    }
+
+    /// After a load of a save state from a file (NodeStates::SizeScratchAfterLoad).
+    void SizeNodeScratchAfterLoad() {
+        node_states.SizeScratchAfterLoad();
+    }
+
+    /// The members that belong to the host process (see Kernel::KThread::ForEachHostMember):
+    /// the bit vectors of the mix graph.
+    template <typename F>
+    void ForEachHostMember(F&& each) {
+        node_states.ForEachHostMember(each);
+        edge_matrix.ForEachHostMember(each);
+    }
+
 private:
     /// Array of sorted mixes
     std::span<MixInfo*> sorted_mix_infos{};

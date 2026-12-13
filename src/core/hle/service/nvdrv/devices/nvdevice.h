@@ -20,6 +20,10 @@ namespace Kernel {
 class KEvent;
 }
 
+namespace Core::SaveState {
+class HostCapture;
+}
+
 namespace Service::Nvidia::Devices {
 
 /// Represents an abstract nvidia device node. It is to be subclassed by concrete device nodes to
@@ -28,6 +32,10 @@ class nvdevice {
 public:
     explicit nvdevice(Core::System& system_) : system{system_} {}
     virtual ~nvdevice() = default;
+
+    /// A save state calls it at a stop point: a device with host-side state that a
+    /// load must put back gives that state to the capture (core/savestate/host_capture.h).
+    virtual void CaptureHostState(Core::SaveState::HostCapture&) {}
 
     /**
      * Handles an ioctl1 request.

@@ -19,6 +19,10 @@
 #include "common/thread.h"
 #include "core/hle/service/audio/errors.h"
 
+namespace Core::SaveState {
+class HostCapture;
+}
+
 namespace Core {
 namespace Memory {
 class Memory;
@@ -87,6 +91,9 @@ public:
      * Finalize the system.
      */
     void Finalize();
+
+    /// A save state: this object and its work buffer, as bytes.
+    void CaptureHostState(Core::SaveState::HostCapture& capture);
 
     /**
      * Start the system.

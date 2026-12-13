@@ -11,7 +11,9 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <utility>
+#include <vector>
 
 #include "common/common_types.h"
 #include "common/logging.h"
@@ -19,6 +21,28 @@
 #include "video_core/host1x/syncpoint_manager.h"
 
 namespace Service {
+
+/// A session's release queue as a save state holds it (Nx2PresentReleases::Saved).
+struct Nx2PresentReleaseState {
+    struct Pending {
+        static constexpr bool plain_data = true;
+        s64 deadline_ns; ///< CoreTiming global time
+        u32 value;
+        u32 reserved;
+    };
+    struct Queue {
+        static constexpr bool plain_data = true;
+        u32 id;
+        u32 next_value;
+        u32 target;
+        u32 drained;
+        u32 timer_armed;
+        u32 reserved;
+        s64 last_deadline_ns;
+    };
+    /// Empty while the session has queued no release.
+    std::optional<std::pair<Queue, std::vector<Pending>>> queue;
+};
 
 /**
  * Release fences for presented native buffers. A buffer is released, in present order, once its
@@ -31,21 +55,30 @@ public:
     // The service advertises fifteen buffer slots.
     static constexpr size_t Capacity = 15;
 
-    /// Starts an empty queue on an already allocated, session-owned release syncpoint.
+    /// Starts an empty queue on an already allocated, session-owned release syncpoint. `timer_`
+    /// is the session's event, whose callback calls OnTimer of the session's queue.
     Nx2PresentReleaseQueue(Core::Timing::CoreTiming& timing_,
-                           Tegra::Host1x::SyncpointManager& syncpoints_, u32 release_id_)
+                           Tegra::Host1x::SyncpointManager& syncpoints_, u32 release_id_,
+                           std::shared_ptr<Core::Timing::EventType> timer_)
         : timing{timing_}, syncpoints{syncpoints_}, release_id{release_id_},
           next_value{syncpoints.GetGuestSyncpointValue(release_id)}, target{next_value},
-          drained{next_value} {
-        timer = Core::Timing::CreateEvent(
-            "nx2:vi2 buffer release",
-            [this](s64, std::chrono::nanoseconds) -> std::optional<std::chrono::nanoseconds> {
-                std::unique_lock lock{mutex};
-                timer_armed = false;
-                ReleaseReady();
-                Drain(lock);
-                return std::nullopt;
-            });
+          drained{next_value}, timer{std::move(timer_)} {}
+
+    /// The queue of a save state, on its syncpoint. A save state stop waits until the GPU
+    /// thread has run every queued composite, so its pending releases are composited; their
+    /// composite requests are gone after a load in any case. The timer event, when armed, comes
+    /// back with the state's core timing events.
+    Nx2PresentReleaseQueue(Core::Timing::CoreTiming& timing_,
+                           Tegra::Host1x::SyncpointManager& syncpoints_,
+                           std::shared_ptr<Core::Timing::EventType> timer_,
+                           const Nx2PresentReleaseState::Queue& state,
+                           std::span<const Nx2PresentReleaseState::Pending> saved)
+        : timing{timing_}, syncpoints{syncpoints_}, release_id{state.id},
+          next_value{state.next_value}, target{state.target}, drained{state.drained},
+          timer_armed{state.timer_armed != 0}, timer{std::move(timer_)} {
+        for (const auto& entry : saved) {
+            pending.push_back({std::chrono::nanoseconds{entry.deadline_ns}, entry.value, true});
+        }
     }
 
     ~Nx2PresentReleaseQueue() {
@@ -72,6 +105,40 @@ public:
         } else {
             Drain(lock);
         }
+    }
+
+    /// The session's timer event is due.
+    void OnTimer() {
+        std::unique_lock lock{mutex};
+        timer_armed = false;
+        ReleaseReady();
+        Drain(lock);
+    }
+
+    /// For a save state load, which brings the queue of the state instead: ends this queue with
+    /// no signal and no timer change. The syncpoint and the core timing events are the state's
+    /// after the load.
+    void Drop() {
+        std::unique_lock lock{mutex};
+        stopped = true;
+        pending.clear();
+        drain_done.wait(lock, [this] { return !draining; });
+    }
+
+    /// Its part of a save state, at a stop.
+    std::pair<Nx2PresentReleaseState::Queue, std::vector<Nx2PresentReleaseState::Pending>>
+    Saved() {
+        std::scoped_lock lock{mutex};
+        std::vector<Nx2PresentReleaseState::Pending> saved;
+        for (const auto& entry : pending) {
+            saved.push_back({entry.deadline.count(), entry.value, 0});
+        }
+        return {{.id = release_id,
+                 .next_value = next_value,
+                 .target = target,
+                 .drained = drained,
+                 .timer_armed = timer_armed ? 1U : 0U},
+                std::move(saved)};
     }
 
     /// How long the newest pending release still waits for its deadline (zero when none does).
@@ -214,25 +281,75 @@ public:
                        Tegra::Host1x::SyncpointManager& syncpoints_, Allocate allocate_,
                        Free free_)
         : timing{timing_}, syncpoints{syncpoints_}, allocate{std::move(allocate_)},
-          free{std::move(free_)} {}
+          free{std::move(free_)} {
+        timer = Core::Timing::CreateEvent(
+            "nx2:vi2 buffer release",
+            [this](s64, std::chrono::nanoseconds) -> std::optional<std::chrono::nanoseconds> {
+                if (const auto current = Current()) {
+                    current->OnTimer();
+                }
+                return std::nullopt;
+            });
+    }
 
     ~Nx2PresentReleases() {
-        if (queue) {
+        if (const auto current = Current()) {
             // A composite callback may still hold the queue; it does nothing once stopped.
-            queue->Stop();
+            current->Stop();
             free(id);
         }
     }
 
     /// See Nx2PresentReleaseQueue::RunAhead.
     std::chrono::nanoseconds RunAhead() {
-        return queue ? queue->RunAhead() : std::chrono::nanoseconds{};
+        const auto current = Current();
+        return current ? current->RunAhead() : std::chrono::nanoseconds{};
+    }
+
+    /// The core timing event of the releases, the same for the session's whole life: a save
+    /// state keeps when it is due (HostCapture::Timer).
+    const std::shared_ptr<Core::Timing::EventType>& Timer() const {
+        return timer;
+    }
+
+    /// The queue for a save state, at a stop.
+    Nx2PresentReleaseState Saved() {
+        const auto current = Current();
+        if (!current) {
+            return {};
+        }
+        auto saved = current->Saved();
+        saved.first.last_deadline_ns = last_deadline.count();
+        return {std::move(saved)};
+    }
+
+    /// A save state load, at its stop: the queue of the state replaces this one. This one is
+    /// dropped and its syncpoint is not freed: nvdrv's syncpoint table is the state's too.
+    void Load(const Nx2PresentReleaseState& state) {
+        std::shared_ptr<Nx2PresentReleaseQueue> loaded;
+        if (state.queue) {
+            const auto& [saved, pending] = *state.queue;
+            loaded = std::make_shared<Nx2PresentReleaseQueue>(timing, syncpoints, timer, saved,
+                                                              pending);
+        }
+        std::shared_ptr<Nx2PresentReleaseQueue> old;
+        {
+            std::scoped_lock lock{queue_mutex};
+            old = std::exchange(queue, std::move(loaded));
+            id = state.queue ? state.queue->first.id : 0;
+            last_deadline = std::chrono::nanoseconds{
+                state.queue ? state.queue->first.last_deadline_ns : 0};
+        }
+        if (old) {
+            old->Drop();
+        }
     }
 
     /// Queues a release `wait` from now (zero or negative: at once). Returns nothing when no
     /// syncpoint can be allocated or every slot is pending.
     std::optional<Release> Queue(std::chrono::nanoseconds wait) {
-        if (!queue) {
+        auto current = Current();
+        if (!current) {
             const auto allocated = allocate();
             if (!allocated) {
                 if (!std::exchange(allocation_logged, true)) {
@@ -240,24 +357,35 @@ public:
                 }
                 return std::nullopt;
             }
+            current = std::make_shared<Nx2PresentReleaseQueue>(timing, syncpoints, *allocated,
+                                                               timer);
+            std::scoped_lock lock{queue_mutex};
             id = *allocated;
-            queue = std::make_shared<Nx2PresentReleaseQueue>(timing, syncpoints, id);
+            queue = current;
         }
         const auto deadline =
             timing.GetGlobalTimeNs() + (std::max)(std::chrono::nanoseconds{0}, wait);
-        const auto value = queue->Queue(deadline);
+        const auto value = current->Queue(deadline);
         if (!value) {
             return std::nullopt;
         }
         last_deadline = (std::max)(last_deadline, deadline);
-        return Release{id, *value, queue->OnComposited(*value), last_deadline};
+        return Release{id, *value, current->OnComposited(*value), last_deadline};
     }
 
 private:
+    /// The present thread makes the queue, and the core timing thread reads it.
+    std::shared_ptr<Nx2PresentReleaseQueue> Current() {
+        std::scoped_lock lock{queue_mutex};
+        return queue;
+    }
+
     Core::Timing::CoreTiming& timing;
     Tegra::Host1x::SyncpointManager& syncpoints;
     Allocate allocate;
     Free free;
+    std::shared_ptr<Core::Timing::EventType> timer;
+    std::mutex queue_mutex;
     std::shared_ptr<Nx2PresentReleaseQueue> queue;
     u32 id{};
     bool allocation_logged{};

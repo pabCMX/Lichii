@@ -93,6 +93,9 @@ public:
         return container;
     }
 
+    /// A save state: the host-side state of the open devices and of the container.
+    void CaptureHostState(Core::SaveState::HostCapture& capture);
+
 private:
     friend class EventInterface;
 

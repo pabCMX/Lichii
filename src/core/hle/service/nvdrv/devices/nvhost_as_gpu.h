@@ -232,6 +232,7 @@ private:
     void Nx2Unmap(u64 gpu_address, u64 size);
     NvCore::SessionId nx2_session{};
     struct Nx2DeviceRange {
+        static constexpr bool plain_data = true; ///< Common::SaveState::IsPlainData
         DAddr address;
         bool heap; ///< Mapped through the session's heap mapper (else an SMMU allocation)
         bool shared{}; ///< A reference to the process's range in Nx2GpuMemoryRegistry
@@ -247,6 +248,11 @@ private:
     // A tile of a sparse region (nx2:gpu 216): its device pages show process memory, or nothing.
     void Nx2SparseTile(u64 gpu_address, u64 cpu_address, u64 size);
     std::map<u64, std::pair<u64, DAddr>> nx2_sparse_ranges; ///< GPU address -> (size, device)
+
+public:
+    /// The records of what this address space maps. The save state module puts back the GPU
+    /// maps and the device maps themselves.
+    void CaptureHostState(Core::SaveState::HostCapture& capture) override;
 };
 
 } // namespace Service::Nvidia::Devices

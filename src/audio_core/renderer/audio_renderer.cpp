@@ -34,6 +34,12 @@ Result Renderer::Initialize(const AudioRendererParameterInternal& params,
     return ResultSuccess;
 }
 
+void Renderer::CaptureHostState(Core::SaveState::HostCapture& capture) {
+    if (initialized) {
+        system.CaptureHostState(capture);
+    }
+}
+
 void Renderer::Finalize() {
     auto session_id{system.GetSessionId()};
 

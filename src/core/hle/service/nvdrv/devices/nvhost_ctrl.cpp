@@ -88,7 +88,9 @@ NvResult nvhost_ctrl::Ioctl3(DeviceFD fd, Ioctl command, std::span<const u8> inp
     return NvResult::NotImplemented;
 }
 
-void nvhost_ctrl::OnOpen(NvCore::SessionId session_id, DeviceFD fd) {}
+void nvhost_ctrl::OnOpen(NvCore::SessionId session_id, DeviceFD fd) {
+    device_fd = fd;
+}
 
 void nvhost_ctrl::OnClose(DeviceFD fd) {}
 
@@ -356,7 +358,8 @@ void nvhost_ctrl::CreateNvEvent(u32 event_id) {
     ASSERT(!event.kevent);
     ASSERT(!event.registered);
     ASSERT(!event.IsBeingUsed());
-    event.kevent = events_interface.CreateEvent(fmt::format("NVCTRL::NvEvent_{}", event_id));
+    event.kevent =
+        events_interface.CreateEvent(fmt::format("NVCTRL{}::NvEvent_{}", device_fd, event_id));
     event.status = EventState::Available;
     event.registered = true;
     const u64 mask = 1ULL << event_id;

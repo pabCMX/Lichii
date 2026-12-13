@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <mutex>
+#include <vector>
 
 #include "common/range_sets.h"
 #include "common/range_sets.inc"
 #include "core/hle/service/nvdrv/core/heap_mapper.h"
+#include "core/savestate/host_capture.h"
 #include "video_core/host1x/host1x.h"
 
 namespace Service::Nvidia::NvCore {
@@ -32,6 +34,39 @@ HeapMapper::~HeapMapper() {
         const size_t offset = start_addr - m_vaddress;
         m_internal->m_device_memory.Unmap(m_daddress + offset, sub_size);
     });
+}
+
+namespace {
+
+/// A mapped range and how many times it is mapped, for a save state.
+struct SavedRange {
+    static constexpr bool plain_data = true; ///< Common::SaveState::IsPlainData
+    VAddr start;
+    VAddr end;
+    s32 count;
+};
+
+} // Anonymous namespace
+
+void HeapMapper::CaptureHostState(Core::SaveState::HostCapture& capture) {
+    capture.State(
+        [this] {
+            std::scoped_lock lock(m_internal->m_guard);
+            std::vector<SavedRange> ranges;
+            m_internal->m_mapped_ranges.ForEach([&](VAddr start, VAddr end, s32 count) {
+                ranges.push_back({start, end, count});
+            });
+            return ranges;
+        },
+        [this](const std::vector<SavedRange>& ranges) {
+            std::scoped_lock lock(m_internal->m_guard);
+            m_internal->m_mapped_ranges.Clear();
+            for (const SavedRange& range : ranges) {
+                for (s32 i = 0; i < range.count; ++i) {
+                    m_internal->m_mapped_ranges.Add(range.start, range.end - range.start);
+                }
+            }
+        });
 }
 
 DAddr HeapMapper::Map(VAddr start, size_t size) {

@@ -216,6 +216,13 @@ void nvhost_as_gpu::OnOpen(NvCore::SessionId session_id, DeviceFD fd) {
     nx2_session = session_id;
 }
 
+void nvhost_as_gpu::CaptureHostState(Core::SaveState::HostCapture& capture) {
+    // The Switch 2 records only. The records of the ioctl mapping path (mapping_map,
+    // allocation_map, the VM allocators) are not in a save: Switch 2 titles do not use it.
+    std::scoped_lock lk{mutex};
+    capture.Copy(nx2_device_ranges, nx2_sparse_ranges);
+}
+
 void nvhost_as_gpu::Nx2Map(u64 gpu_address, u64 cpu_address, u64 size) {
     DAddr device_address{};
     bool fresh = false; ///< Mapped to the current pages just now

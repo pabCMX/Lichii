@@ -96,6 +96,9 @@
 #include "core/hle/service/sm/sm.h"
 #include "core/hle/service/server_manager.h"
 #include "core/hle/service/service.h"
+#include "core/savestate/host_capture.h"
+#include "core/savestate/host_only.h"
+#include "core/savestate/manager.h"
 
 namespace Service {
 
@@ -1157,6 +1160,21 @@ private:
         bool warned{};          ///< Logged that the pool ran out for its blocks
         bool tiles{};           ///< The game maps its own memory into it (216): no blocks
         std::vector<bool> tile_pages; ///< Pages a tile maps, once `tiles`
+
+        /// A save state for a later boot (common/savestate/plain_pack.h).
+        friend void Pack(Common::SaveState::Packer& out, const SparseRegion& region) {
+            Pack(out, region.gpu_only);
+            Pack(out, region.size);
+            Pack(out, region.blocks);
+            Pack(out, region.warned);
+            Pack(out, region.tiles);
+            Pack(out, region.tile_pages);
+        }
+        friend bool Unpack(Common::SaveState::Unpacker& in, SparseRegion& region) {
+            return Unpack(in, region.gpu_only) && Unpack(in, region.size) &&
+                   Unpack(in, region.blocks) && Unpack(in, region.warned) &&
+                   Unpack(in, region.tiles) && Unpack(in, region.tile_pages);
+        }
     };
     std::map<u64, SparseRegion> m_sparse_regions; ///< By GPU address
     u64 m_sparse_blocks{};       ///< Sparse blocks backed so far
@@ -1297,6 +1315,8 @@ private:
         std::unique_lock lk{m_region_mutex};
         while (m_reserve_cv.wait(lk, stop, needs_block) && !stop.stop_requested()) {
             lk.unlock();
+            // Not while a save state stop holds the machine: this allocates and maps memory.
+            const auto work = system.SaveStates().Gate().Work();
             auto backing = AllocateGpuOnlyBacking(SparseBlockSize, false, true);
             lk.lock();
             if (backing) {
@@ -1651,6 +1671,7 @@ private:
     std::map<u64, GpuOnlyRegion> m_gpu_only_regions; ///< By GPU address
     std::map<u64, u64> m_gpu_only_ranges; ///< 214 regions without the sparse flag: GPU address -> size
     struct GpuOnlyTile {
+        static constexpr bool plain_data = true; ///< Common::SaveState::IsPlainData
         u64 size;
         u64 region; ///< Start of its GPU-only region
         u32 memory_handle;
@@ -1665,6 +1686,148 @@ private:
     u64 m_gpu_only_tile_max{};   ///< Largest such tile, bounds the search
     u64 m_gpu_only_tile_bytes{}; ///< GPU-only region memory the game maps right now
     std::vector<ReleasedRegion> m_released_regions;
+
+public:
+    /// A save state: the tables of this session. The save state module puts back the
+    /// map tables that go with them (the game's page table, the device maps, the GPU maps).
+    void CaptureHostState(Core::SaveState::HostCapture& capture) override {
+        {
+            std::scoped_lock lk{m_region_mutex};
+            capture.Copy(m_sparse_regions, m_sparse_blocks, m_sparse_backed_bytes,
+                         m_sparse_zero_bytes, m_sparse_released_bytes, m_tile_bytes,
+                         m_gpu_only_bytes, m_gpu_only_peak, m_reserve_wanted, m_reserve_exhausted,
+                         m_deferred_blocks, m_deferred_count, m_gpu_only_ranges, m_gpu_only_tiles,
+                         m_gpu_only_memory, m_shared_memory, m_shared_regions, m_gpu_only_tile_max,
+                         m_gpu_only_tile_bytes, m_events, m_memory, m_next_memory_handle,
+                         m_devices);
+        }
+        capture.Atomic(m_alias_hint);
+
+        // The backings: the reserve, the GPU-only regions and the released regions. Each one
+        // owns a page group, whose block list is kernel memory. After a load that memory is
+        // the save's again, so a group only takes the two ends of its list.
+        //
+        // Two entries: the numbers of every backing, and then the ends of the lists. A state
+        // for a later boot copies numbers and moves pointers.
+        //
+        // The flag of a released region is an object that work on the GPU thread can hold. A
+        // same-boot load keeps the object and puts back its value. A load from a file has no
+        // such work: its released regions are done.
+        auto flags = std::make_shared<std::vector<std::shared_ptr<std::atomic<bool>>>>();
+        capture.State(
+            [this, flags] {
+                std::scoped_lock lock{m_region_mutex};
+                SavedBackings saved;
+                for (const MappedBacking& backing : m_reserve) {
+                    saved[0].push_back({0, backing.address, backing.size, backing.reserved, false});
+                }
+                for (const auto& [gpu_address, region] : m_gpu_only_regions) {
+                    saved[1].push_back(
+                        {gpu_address, region.cpu_address, region.size, region.reserved, false});
+                }
+                flags->clear();
+                for (const ReleasedRegion& released : m_released_regions) {
+                    saved[2].push_back({0, released.region.cpu_address, released.region.size,
+                                        released.region.reserved, released.done->load()});
+                    flags->push_back(released.done);
+                }
+                return saved;
+            },
+            [this, flags](const SavedBackings& saved) {
+                std::scoped_lock lock{m_region_mutex};
+                // The page groups of the present machine give up their block lists with no
+                // change to the lists.
+                for (MappedBacking& backing : m_reserve) {
+                    backing.pages->AttachHostState({});
+                }
+                for (auto& [gpu_address, region] : m_gpu_only_regions) {
+                    region.pages->AttachHostState({});
+                }
+                for (ReleasedRegion& released : m_released_regions) {
+                    released.region.pages->AttachHostState({});
+                }
+                m_reserve.clear();
+                m_gpu_only_regions.clear();
+                m_released_regions.clear();
+
+                // Each backing again, with a page group that has no list yet.
+                auto& kernel_core = system.Kernel();
+                const auto pages = [&] {
+                    return std::make_unique<Kernel::KPageGroup>(
+                        kernel_core, std::addressof(
+                                         kernel_core.GetSystemSystemResource().GetBlockInfoManager()));
+                };
+                for (const SavedBacking& backing : saved[0]) {
+                    m_reserve.push_back({backing.address, backing.size, pages(), backing.reserved});
+                }
+                for (const SavedBacking& backing : saved[1]) {
+                    m_gpu_only_regions[backing.gpu_address] = {backing.address, backing.size,
+                                                               pages(), backing.reserved};
+                }
+                const bool same_boot = flags->size() == saved[2].size();
+                for (size_t index = 0; index < saved[2].size(); ++index) {
+                    const SavedBacking& backing = saved[2][index];
+                    auto done = same_boot ? (*flags)[index]
+                                          : std::make_shared<std::atomic<bool>>(true);
+                    if (same_boot) {
+                        done->store(backing.done);
+                    }
+                    m_released_regions.push_back(
+                        {{backing.address, backing.size, pages(), backing.reserved},
+                         std::move(done)});
+                }
+            });
+        capture.PointerState(
+            [this] {
+                std::scoped_lock lock{m_region_mutex};
+                std::vector<u64> ends;
+                ForEachBackingPages([&](Kernel::KPageGroup& group) {
+                    const auto state = group.CopyHostState();
+                    ends.push_back(reinterpret_cast<u64>(state.first_block));
+                    ends.push_back(reinterpret_cast<u64>(state.last_block));
+                });
+                return ends;
+            },
+            [this](std::span<const u64> ends) {
+                std::scoped_lock lock{m_region_mutex};
+                size_t next = 0;
+                ForEachBackingPages([&](Kernel::KPageGroup& group) {
+                    if (next + 2 <= ends.size()) {
+                        group.AttachHostState(
+                            {reinterpret_cast<Kernel::KBlockInfo*>(ends[next]),
+                             reinterpret_cast<Kernel::KBlockInfo*>(ends[next + 1])});
+                    }
+                    next += 2;
+                });
+            });
+    }
+
+private:
+    /// The numbers of one backing in a save state.
+    struct SavedBacking {
+        static constexpr bool plain_data = true; ///< Common::SaveState::IsPlainData
+        u64 gpu_address; ///< Its key in m_gpu_only_regions
+        u64 address;
+        u64 size;
+        u64 reserved;
+        bool done; ///< The flag of a released region
+    };
+    /// The reserve, the GPU-only regions, the released regions.
+    using SavedBackings = std::array<std::vector<SavedBacking>, 3>;
+
+    /// The page group of every backing, in the order of SavedBackings. Needs m_region_mutex.
+    template <typename Func>
+    void ForEachBackingPages(Func&& func) {
+        for (MappedBacking& backing : m_reserve) {
+            func(*backing.pages);
+        }
+        for (auto& [gpu_address, region] : m_gpu_only_regions) {
+            func(*region.pages);
+        }
+        for (ReleasedRegion& released : m_released_regions) {
+            func(*released.region.pages);
+        }
+    }
 
     // Takes the destroyed regions the GPU thread is done with. Needs m_region_mutex; FreeBackings
     // returns their pages to the kernel without it.
@@ -1707,6 +1870,7 @@ private:
     }
 
     struct GpuMemory {
+        static constexpr bool plain_data = true; ///< Common::SaveState::IsPlainData
         u64 address;
         u64 size;
     };
@@ -1781,6 +1945,7 @@ struct Nx2NativeObjects {
         std::string codec;
     };
     struct Memory {
+        static constexpr bool plain_data = true; ///< Common::SaveState::IsPlainData
         u64 size{};
         u64 address{}; // CPU (== GPU) address once bound by 114/423
         u64 bound_size{}; // the range 114/423 bound, once `bound`
@@ -1805,6 +1970,37 @@ struct Nx2NativeObjects {
         bool owns_backing{};   // 426 owns the SMMU backing for this image (release when unmapped)
         bool primary_mapped{}; // primary GPU VA (cpu_address) is currently held by a 426 map
         std::vector<u64> alias_gpu_vas; // extra GPU VAs when 426 maps the image simultaneously
+
+        /// A save state for a later boot: every member but the mutex, which is an object of
+        /// this process.
+        friend void Pack(Common::SaveState::Packer& out, const Image& image) {
+            Pack(out, image.memory);
+            Pack(out, image.preference);
+            Pack(out, image.size);
+            Pack(out, image.count);
+            Pack(out, image.offset);
+            Pack(out, image.window_pool);
+            Pack(out, image.decoder);
+            Pack(out, image.gpu_read);
+            Pack(out, image.pitch_frame);
+            Pack(out, image.gpu_maps);
+            Pack(out, image.mapped_here);
+            Pack(out, image.owns_backing);
+            Pack(out, image.primary_mapped);
+            Pack(out, image.alias_gpu_vas);
+        }
+        /// Fails for a decoder image: its mutex belongs to a movie session, and a movie
+        /// session is not loaded from a file.
+        friend bool Unpack(Common::SaveState::Unpacker& in, Image& image) {
+            return Unpack(in, image.memory) && Unpack(in, image.preference) &&
+                   Unpack(in, image.size) && Unpack(in, image.count) &&
+                   Unpack(in, image.offset) && Unpack(in, image.window_pool) &&
+                   Unpack(in, image.decoder) && Unpack(in, image.gpu_read) &&
+                   Unpack(in, image.pitch_frame) && Unpack(in, image.gpu_maps) &&
+                   Unpack(in, image.mapped_here) && Unpack(in, image.owns_backing) &&
+                   Unpack(in, image.primary_mapped) && Unpack(in, image.alias_gpu_vas) &&
+                   !image.decoder;
+        }
     };
     std::mutex mutex;
     std::map<u32, Memory> memories;
@@ -2189,6 +2385,17 @@ public:
             {358, &INx2Vi2Session::StubReplyZeroed, "Unknown358"},
             {359, &INx2Vi2Session::StubReplyZeroed, "Unknown359"},
         });
+        m_releases.emplace(
+            system.CoreTiming(), system.Host1x().GetSyncpointManager(),
+            [this]() -> std::optional<u32> {
+                auto* const syncpoints = ReleaseSyncpoints();
+                return syncpoints ? syncpoints->TryAllocateSyncpoint(true) : std::nullopt;
+            },
+            [this](u32 id) {
+                if (auto* const syncpoints = ReleaseSyncpoints()) {
+                    syncpoints->FreeSyncpoint(id);
+                }
+            });
     }
 
     ~INx2Vi2Session() override {
@@ -2427,23 +2634,6 @@ private:
         if (pacing && pacing->capped) {
             return std::nullopt;
         }
-        if (!m_releases) {
-            m_releases.emplace(
-                system.CoreTiming(), system.Host1x().GetSyncpointManager(),
-                [this]() -> std::optional<u32> {
-                    const auto service =
-                        system.ServiceManager().GetService<Nvidia::NVDRV>("nvdrv", false);
-                    if (!service) {
-                        return std::nullopt;
-                    }
-                    m_release_module = service->GetModule();
-                    return m_release_module->GetContainer().GetSyncpointManager()
-                        .TryAllocateSyncpoint(true);
-                },
-                [this](u32 id) {
-                    m_release_module->GetContainer().GetSyncpointManager().FreeSyncpoint(id);
-                });
-        }
         hold_until = std::chrono::steady_clock::now() +
                      (hold ? m_releases->RunAhead() : std::chrono::nanoseconds{0});
         // Deadlines keep the pacer's interval and catch-up; CoreTiming has another epoch, so the
@@ -2467,6 +2657,20 @@ private:
         return release;
     }
 
+    /// nvdrv's syncpoint allocator, which the release syncpoint comes from. A queue that a save
+    /// state load brought has its syncpoint from the state's table, so the module is found when
+    /// it is first needed.
+    Nvidia::NvCore::SyncpointManager* ReleaseSyncpoints() {
+        if (!m_release_module) {
+            const auto service = system.ServiceManager().GetService<Nvidia::NVDRV>("nvdrv", false);
+            if (!service) {
+                return nullptr;
+            }
+            m_release_module = service->GetModule();
+        }
+        return &m_release_module->GetContainer().GetSyncpointManager();
+    }
+
     // Release fences of queued presents; m_release_module holds the nvdrv allocator of their
     // syncpoint.
     std::shared_ptr<Nvidia::Module> m_release_module;
@@ -2486,6 +2690,27 @@ private:
     } m_stats{};
     u32 m_previous_fence_id{~0U}; // none yet (WaitForFrame ignores ids >= 192)
     u32 m_previous_fence_value{};
+
+public:
+    /// The next present waits for the fence of the present before it. After a load that must be
+    /// the fence of the save's timeline, or the wait runs into its 4 s limit. The event of that
+    /// wait is made at the first wait: one made after the save is gone after a load.
+    /// A title with no frames ahead releases its buffers through a queue (QueueRelease): the
+    /// pending releases and when the next one is due go into the state, or a present after a
+    /// load waits for a release that never comes.
+    void CaptureHostState(Core::SaveState::HostCapture& capture) override {
+        capture.Object(m_previous_fence_id);
+        capture.Object(m_previous_fence_value);
+        capture.Object(m_frame_wait_event);
+        capture.Object(m_frame_wait_event_attempted);
+        capture.State([this] { return m_releases->Saved().queue; },
+                      [this](const decltype(Nx2PresentReleaseState::queue)& queue) {
+                          m_releases->Load({queue});
+                      });
+        capture.Timer(m_releases->Timer());
+    }
+
+private:
 
     // The console flips one frame per 60 Hz vblank and keeps the rest queued, so a game can't
     // present faster than that. Every slot is reported free here: hold each present until the
@@ -3800,6 +4025,7 @@ private:
             m_clock.Reset();
             m_stream_start.reset();
             m_last_decoded_pts.reset();
+            m_movie_open = true;
         }
         if (!m_worker.joinable()) {
             m_worker = std::thread{[this] { DecodeLoop(); }};
@@ -4046,8 +4272,30 @@ private:
             m_clock.Reset();
             m_stream_start.reset();
             m_last_decoded_pts.reset();
+            m_movie_open = false;
         }
         TipcReplyWords(ctx, {});
+    }
+
+    /// A save state load, at its stop: the movie ends as at Finalize, and the decoder drops its
+    /// input, its decoded and finished frames, and the frame it is about to write. The ready
+    /// timer runs on a host thread, so it stops first. The decoder writes images and syncpoint
+    /// values only inside the service gate, which the stop holds closed: a frame that waits there
+    /// is dropped when the gate opens (m_cancel_frame), and a decode in flight is dropped by the
+    /// flush.
+    bool EndForLoad() {
+        m_ready->SetRunning(system.Kernel(), false);
+        {
+            std::scoped_lock lk{m_mutex};
+            m_inputs.Clear();
+            m_decoded.clear();
+            m_outputs.clear();
+            m_flush = true;
+            m_movie_open = false;
+            m_cancel_frame = m_writing;
+        }
+        m_cv.notify_all();
+        return true;
     }
 
     s64 HostTimeUs() const {
@@ -4202,6 +4450,18 @@ private:
                 if (fence) {
                     WaitForRelease(*fence);
                 }
+                // Not while a save state stop holds the machine: the frame goes to guest memory
+                // through the game's map, and the syncpoint below can write it too.
+                const auto work = system.SaveStates().Gate().Work();
+                lk.lock();
+                if (std::exchange(m_cancel_frame, false)) {
+                    // A load ended the movie while the frame waited: it belongs to the time
+                    // before the load.
+                    m_writing = false;
+                    m_free.push_front(image);
+                    continue;
+                }
+                lk.unlock();
                 const auto [width, height] = WriteImage(decoder.get(), image, frame, bytes);
                 lk.lock();
                 // Even an image written during a flush counts: the client waits for its value.
@@ -4263,6 +4523,7 @@ private:
             if (input.end) {
                 m_config_sent = false;
             }
+            m_decoding_input = true;
             lk.unlock();
             if (!decoder || decoder->Name() != codec) {
                 if (codec.empty()) {
@@ -4285,6 +4546,8 @@ private:
                                        std::chrono::steady_clock::now() - decode_start)
                                        .count();
             lk.lock();
+            // The results go to m_decoded, or are dropped, before m_mutex is unlocked again.
+            m_decoding_input = false;
             m_decoded_frames += pictures.size();
             if (Nx2VideoTraceEnabled()) {
                 LOG_INFO(Service,
@@ -4555,6 +4818,8 @@ private:
     std::map<u32, Fence> m_release_fences;
     std::set<u32> m_completed_free;    ///< Free images whose fences CompleteHandedFences passed
     bool m_writing{};                  ///< DecodeLoop is writing an image it took from m_free
+    bool m_decoding_input{};           ///< DecodeLoop decodes an input it took from m_inputs
+    bool m_cancel_frame{};             ///< The frame of m_writing is dropped (EndForLoad)
     bool m_writing_completed{};        ///< CompleteHandedFences passed that image's fence
     std::deque<Output> m_outputs;      ///< Finished, for 213
     std::optional<u32> m_acquired_image; ///< The output image the client acquired last
@@ -4565,6 +4830,21 @@ private:
     bool m_flush{};
     bool m_quit{};
     std::thread m_worker;
+    bool m_movie_open{}; ///< From Configure to Finalize
+    /// A save refuses while a movie plays or its decoder still has input or a frame to write.
+    /// A load ends the movie (EndForLoad).
+    Core::SaveState::HostOnlyCheck m_host_only{
+        [this]() -> std::optional<std::string> {
+            std::scoped_lock lk{m_mutex};
+            // A decode in flight that a flush drops, and a frame that is dropped at the gate,
+            // write nothing.
+            if (!m_movie_open && m_inputs.Size() == 0 && (!m_decoding_input || m_flush) &&
+                m_decoded.empty() && (!m_writing || m_cancel_frame)) {
+                return std::nullopt;
+            }
+            return "the video decoder is still active";
+        },
+        [this] { return EndForLoad(); }};
 };
 
 // Placeholder for the Switch 2 graphics-system server that nn::gsv::BootWithRemoteMemory talks
@@ -4767,6 +5047,38 @@ private:
     }
 
     std::set<u32> m_address_spaces;        ///< Ids attached with 434
+
+public:
+    /// A save state: the native memories and images that the game registered.
+    void CaptureHostState(Core::SaveState::HostCapture& capture) override {
+        std::scoped_lock lk{m_objects->mutex};
+        capture.Copy(m_objects->memories, m_objects->images, m_objects->next_memory,
+                     m_objects->next_image);
+        capture.Copy(m_address_spaces);
+        capture.Object(m_client_handle_registered);
+        // The syncpoint pages of the game, as guest addresses, and the two events of that
+        // exchange. The game of a state has its pages where it put them, and the mirror of the
+        // syncpoint manager writes to them.
+        capture.Object(m_syncpt_events);
+        capture.State(
+            [this] { return std::array<u64, 3>{m_syncpt_rw, m_syncpt_ro, m_syncpt_count}; },
+            [this](const std::array<u64, 3>& pages) {
+                if (pages[0] != m_syncpt_rw || pages[1] != m_syncpt_ro) {
+                    LOG_INFO(Service,
+                             "nx2:gsv syncpoint pages of the loaded state: rw {:#x}, ro {:#x} "
+                             "(before the load {:#x}, {:#x})",
+                             pages[0], pages[1], m_syncpt_rw, m_syncpt_ro);
+                }
+                m_syncpt_rw = pages[0];
+                m_syncpt_ro = pages[1];
+                m_syncpt_count = static_cast<u32>(pages[2]);
+                if (m_syncpt_memory != nullptr) {
+                    SetSyncptMirror();
+                }
+            });
+    }
+
+private:
     bool m_client_handle_registered = false; ///< Set by 11
 
     // Index of the first raw data word of a TIPC request: header (2 words), then an optional
@@ -4879,13 +5191,7 @@ private:
             // the client's TryWaitNativeSync reads this page, and a client woken by an answered
             // wait (nx2:syncpt 201) before the next poll read the old value. Yoshi and the
             // Mysterious Book's movie player then aborted on purpose (2162-0001) a few minutes in.
-            system.Host1x().GetSyncpointManager().SetGuestMirror(
-                [memory = m_syncpt_memory, values = m_syncpt_ro + SyncptValuesOffset,
-                 count = std::min(m_syncpt_count, HostSyncpoints)](u32 id, u32 value) {
-                    if (id < count) {
-                        memory->Write64(values + u64{id} * 8, value);
-                    }
-                });
+            SetSyncptMirror();
             if (!m_syncpt_poll) {
                 m_syncpt_poll = Core::Timing::CreateEvent(
                     "nx2:gsv:SyncptPoll",
@@ -4908,6 +5214,17 @@ private:
         rb.Push(ResultSuccess);
         rb.PushCopyObjects(ctx, *m_syncpt_events[0]); // signalled by the client
         rb.PushCopyObjects(ctx, m_syncpt_events[1]->GetReadableEvent());
+    }
+
+    /// Makes the syncpoint manager write each guest increment to the game's value page.
+    void SetSyncptMirror() {
+        system.Host1x().GetSyncpointManager().SetGuestMirror(
+            [memory = m_syncpt_memory, values = m_syncpt_ro + SyncptValuesOffset,
+             count = std::min(m_syncpt_count, HostSyncpoints)](u32 id, u32 value) {
+                if (id < count) {
+                    memory->Write64(values + u64{id} * 8, value);
+                }
+            });
     }
 
     // Mirrors Eden's guest syncpoint values into the shared RO page. Returns true if any changed.

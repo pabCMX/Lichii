@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <memory>
 #include <vector>
 
 #include "common/common_types.h"
@@ -13,6 +14,12 @@ namespace AudioCore::Renderer {
 struct BitArray {
     void reset() {
         buffer.assign(buffer.size(), false);
+    }
+
+    /// The member that belongs to the host process (see Kernel::KThread::ForEachHostMember).
+    template <typename F>
+    void ForEachHostMember(F&& each) {
+        each(std::addressof(buffer), sizeof(buffer));
     }
 
     /// Bits

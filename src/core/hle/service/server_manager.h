@@ -7,6 +7,7 @@
 
 #include <functional>
 #include <list>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <vector>
@@ -66,6 +67,16 @@ public:
 
     static void RunServer(std::unique_ptr<ServerManager>&& server);
 
+    /// What a save state reads of one session.
+    struct SessionView {
+        const Kernel::KServerSession* server_session;
+        std::shared_ptr<SessionRequestManager> manager;
+        bool deferred; ///< Its request waits for a retry
+        std::shared_ptr<HLERequestContext> context; ///< The request it handles or handled last
+    };
+    /// Calls func for each session of this server. The service loops must hold at the gate.
+    void ForEachSession(const std::function<void(const SessionView&)>& func);
+
 private:
     void LinkToDeferredList(MultiWaitHolder* holder);
     void LinkDeferred();
@@ -114,6 +125,8 @@ private:
     std::vector<std::jthread> m_threads{};
     std::stop_source m_stop_source{};
     bool m_loop_skipped{};
+    /// Wakes the waiting loop thread when the save state gate closes (core/savestate).
+    u64 m_gate_waker{};
 };
 
 } // namespace Service

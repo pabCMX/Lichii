@@ -18,9 +18,14 @@ namespace AudioCore::Sink {
 class Sink;
 }
 
+namespace Core::SaveState {
+class HostCapture;
+}
+
 namespace Service::Audio {
 
 struct SysmixOutputCounters {
+    static constexpr bool plain_data = true; ///< Common::SaveState::IsPlainData
     u64 ticks{};
     u64 copied_frames{};
     u64 accepted_frames{};
@@ -56,6 +61,10 @@ public:
     Kernel::KReadableEvent* GetDataEvent();
     SysmixOutputCounters GetCounters() const;
     bool IsOwnedBy(const Kernel::KProcess* process) const;
+
+    /// A save state: the stream's format, its cursor in the guest's ring and its
+    /// flags. The ring itself is guest memory. The host stream is not in it.
+    void CaptureHostState(Core::SaveState::HostCapture& capture);
 
 private:
     struct Impl;

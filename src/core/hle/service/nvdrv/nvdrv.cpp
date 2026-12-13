@@ -182,6 +182,14 @@ Module::Module(Core::System& system)
 
 Module::~Module() {}
 
+void Module::CaptureHostState(Core::SaveState::HostCapture& capture) {
+    container.CaptureHostState(capture);
+    for (const auto& [fd, device] : open_files) {
+        device->CaptureHostState(capture);
+    }
+    Devices::Nx2GpuMemoryRegistry::Get().CaptureHostState(capture);
+}
+
 NvResult Module::VerifyFD(DeviceFD fd) const {
     if (fd < 0) {
         LOG_ERROR(Service_NVDRV, "Invalid DeviceFD={}!", fd);

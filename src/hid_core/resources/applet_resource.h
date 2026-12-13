@@ -96,6 +96,9 @@ public:
     u64 GetActiveAruid();
     Result GetSharedMemoryHandle(Kernel::KSharedMemory** out_handle, u64 aruid);
     Result GetSharedMemoryFormat(SharedMemoryFormat** out_shared_memory_format, u64 aruid);
+    /// After a save state load from another boot: each applet's shared memory address is
+    /// taken from its kernel object again (SharedMemoryHolder::RefreshAddress).
+    void RefreshSharedMemoryAddresses();
     AruidData* GetAruidData(u64 aruid);
     AruidData* GetAruidDataByIndex(std::size_t aruid_index);
 

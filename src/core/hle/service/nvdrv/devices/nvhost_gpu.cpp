@@ -47,11 +47,15 @@ nvhost_gpu::nvhost_gpu(Core::System& system_, EventInterface& events_interface_,
       syncpoint_manager{core_.GetSyncpointManager()}, nvmap{core.GetNvMapFile()},
       channel_state{system.GPU().AllocateChannel()} {
     channel_syncpoint = syncpoint_manager.AllocateSyncpoint(false);
-    sm_exception_breakpoint_int_report_event =
-        events_interface.CreateEvent("GpuChannelSMExceptionBreakpointInt");
-    sm_exception_breakpoint_pause_report_event =
-        events_interface.CreateEvent("GpuChannelSMExceptionBreakpointPause");
-    error_notifier_event = events_interface.CreateEvent("GpuChannelErrorNotifier");
+    // The id of the channel is in each name: a save state knows a channel by it, and all the
+    // channels make their events through one context.
+    const s32 id = channel_state->bind_id;
+    sm_exception_breakpoint_int_report_event = events_interface.CreateEvent(
+        fmt::format("GpuChannel{}:SMExceptionBreakpointInt", id));
+    sm_exception_breakpoint_pause_report_event = events_interface.CreateEvent(
+        fmt::format("GpuChannel{}:SMExceptionBreakpointPause", id));
+    error_notifier_event =
+        events_interface.CreateEvent(fmt::format("GpuChannel{}:ErrorNotifier", id));
 }
 
 nvhost_gpu::~nvhost_gpu() {
@@ -689,7 +693,8 @@ Kernel::KEvent* nvhost_gpu::QueryEvent(u32 event_id) {
             // Nothing signals it yet.
             auto*& event = nx2_events[event_id];
             if (event == nullptr) {
-                event = events_interface.CreateEvent(fmt::format("GpuChannelNx2Event{}", event_id));
+                event = events_interface.CreateEvent(fmt::format(
+                    "GpuChannel{}:Nx2Event{}", channel_state->bind_id, event_id));
             }
             LOG_WARNING(Service_NVDRV, "(STUBBED) Switch 2 channel event {}", event_id);
             return event;

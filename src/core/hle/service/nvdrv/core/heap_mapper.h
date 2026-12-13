@@ -7,6 +7,10 @@
 #include "common/common_types.h"
 #include "core/device_memory_manager.h"
 
+namespace Core::SaveState {
+class HostCapture;
+}
+
 namespace Tegra::Host1x {
 class Host1x;
 } // namespace Tegra::Host1x
@@ -35,6 +39,10 @@ public:
     size_t GetRegionSize() const {
         return m_size;
     }
+
+    /// A save state: which ranges are mapped, and how many times. The device maps
+    /// themselves are put back by the save state module.
+    void CaptureHostState(Core::SaveState::HostCapture& capture);
 
 private:
     struct HeapMapperInternal;

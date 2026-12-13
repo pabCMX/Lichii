@@ -90,6 +90,25 @@ Result NPad::Activate() {
     return ResultSuccess;
 }
 
+void NPad::RefreshSharedMemory() {
+    std::scoped_lock lock{mutex};
+    std::scoped_lock shared_lock{*applet_resource_holder.shared_mutex};
+    for (std::size_t aruid_index = 0; aruid_index < AruidIndexMax; ++aruid_index) {
+        auto* const data =
+            applet_resource_holder.applet_resource->GetAruidDataByIndex(aruid_index);
+        if (data == nullptr || data->shared_memory_format == nullptr) {
+            continue;
+        }
+        for (std::size_t i = 0; i < controller_data[aruid_index].size(); ++i) {
+            auto& controller = controller_data[aruid_index][i];
+            if (controller.shared_memory != nullptr) {
+                controller.shared_memory =
+                    &data->shared_memory_format->npad.npad_entry[i].internal_state;
+            }
+        }
+    }
+}
+
 Result NPad::Activate(u64 aruid) {
     std::scoped_lock lock{mutex};
     std::scoped_lock shared_lock{*applet_resource_holder.shared_mutex};

@@ -3,6 +3,7 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <utility>
 
 #include "common/scope_exit.h"
@@ -20,8 +21,10 @@
 #include "core/hle/kernel/svc_results.h"
 #include "core/hle/service/hle_ipc.h"
 #include "core/hle/service/ipc_helpers.h"
+#include "core/hle/service/kernel_helpers.h"
 #include "core/hle/service/server_manager.h"
 #include "core/hle/service/sm/sm.h"
+#include "core/savestate/manager.h"
 
 namespace Service {
 
@@ -90,13 +93,36 @@ ServerManager::ServerManager(Core::System& system)
 
     // Register event.
     Kernel::KEvent::Register(system.Kernel(), m_wakeup_event);
+    KernelHelpers::SetDebugEventName(
+        std::addressof(m_wakeup_event->GetReadableEvent()),
+        KernelHelpers::CurrentProcessEventName(system.Kernel(), "server loop wake-up"));
 
     // Link to holder.
     m_wakeup_holder.emplace(std::addressof(m_wakeup_event->GetReadableEvent()));
     m_wakeup_holder->LinkToMultiWait(std::addressof(m_deferred_list));
+
+    // A closing save state gate wakes the loop, which then holds at the gate.
+    m_gate_waker = m_system.SaveStates().Gate().AddWaker(
+        [this] { m_wakeup_event->Signal(m_system.Kernel()); });
+}
+
+void ServerManager::ForEachSession(const std::function<void(const SessionView&)>& func) {
+    std::scoped_lock ll{m_deferred_list_mutex};
+    for (Session& session : m_sessions) {
+        const bool deferred = std::find(m_deferred_sessions.begin(), m_deferred_sessions.end(),
+                                        std::addressof(session)) != m_deferred_sessions.end();
+        func(SessionView{
+            .server_session = static_cast<const Kernel::KServerSession*>(session.GetNativeHandle()),
+            .manager = session.GetManager(),
+            .deferred = deferred,
+            .context = session.GetContext(),
+        });
+    }
 }
 
 ServerManager::~ServerManager() {
+    m_system.SaveStates().Gate().RemoveWaker(m_gate_waker);
+
     // Signal stop.
     m_stop_source.request_stop();
     if (!m_loop_skipped) {
@@ -236,6 +262,9 @@ Result ServerManager::ManageDeferral(Kernel::KEvent** out_event) {
 
     // Register the event.
     Kernel::KEvent::Register(m_system.Kernel(), m_deferral_event);
+    KernelHelpers::SetDebugEventName(
+        std::addressof(m_deferral_event->GetReadableEvent()),
+        KernelHelpers::CurrentProcessEventName(m_system.Kernel(), "server loop deferral"));
 
     // Set the output.
     *out_event = m_deferral_event;
@@ -309,6 +338,11 @@ MultiWaitHolder* ServerManager::WaitSignaled() {
             return nullptr;
         }
 
+        // A save state operation holds every loop thread at the gate, outside this wait.
+        if (m_system.SaveStates().Gate().IsClosed()) {
+            return nullptr;
+        }
+
         auto* selected = m_multi_wait.WaitAny(m_system.Kernel());
         if (selected == std::addressof(*m_wakeup_holder)) {
             // Clear and restart if we were woken up.
@@ -344,7 +378,14 @@ bool ServerManager::WaitAndProcessImpl() {
 }
 
 Result ServerManager::LoopProcessImpl() {
+    auto& gate = m_system.SaveStates().Gate();
+    gate.EnterLoop();
+    SCOPE_EXIT {
+        gate.LeaveLoop();
+    };
+
     while (!m_stop_source.stop_requested()) {
+        gate.Pass();
         this->WaitAndProcessImpl();
     }
 

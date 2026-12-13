@@ -25,6 +25,9 @@ public:
                             s32 session_id);
     ~IAudioRenderer() override;
 
+    /// A save state: the audio renderer's state is host memory.
+    void CaptureHostState(Core::SaveState::HostCapture& capture) override;
+
 private:
     Result GetSampleRate(Out<u32> out_sample_rate);
     Result GetSampleCount(Out<u32> out_sample_count);

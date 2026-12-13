@@ -413,6 +413,11 @@ private:
     std::shared_ptr<Nx2SysmixStreams> streams;
     std::shared_ptr<SysmixOutput> stream;
     u32 id;
+
+public:
+    void CaptureHostState(Core::SaveState::HostCapture& capture) override {
+        stream->CaptureHostState(capture);
+    }
 };
 
 class INx2SysmixUserSession final : public ServiceFramework<INx2SysmixUserSession> {

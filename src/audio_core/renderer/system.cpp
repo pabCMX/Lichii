@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <chrono>
+#include <memory>
 #include <span>
 
 #include "audio_core/adsp/apps/audio_renderer/audio_renderer.h"
@@ -17,8 +18,12 @@
 #include "audio_core/renderer/command/command_buffer.h"
 #include "audio_core/renderer/command/command_generator.h"
 #include "audio_core/renderer/command/command_list_header.h"
+#include "audio_core/renderer/effect/delay.h"
 #include "audio_core/renderer/effect/effect_info_base.h"
 #include "audio_core/renderer/effect/effect_result_state.h"
+#include "audio_core/renderer/effect/i3dl2.h"
+#include "audio_core/renderer/effect/light_limiter.h"
+#include "audio_core/renderer/effect/reverb.h"
 #include "audio_core/renderer/memory/memory_pool_info.h"
 #include "audio_core/renderer/memory/pool_mapper.h"
 #include "audio_core/renderer/mix/mix_info.h"
@@ -37,6 +42,7 @@
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_transfer_memory.h"
 #include "core/memory.h"
+#include "core/savestate/host_capture.h"
 
 namespace AudioCore::Renderer {
 
@@ -400,13 +406,93 @@ Result System::Initialize(const AudioRendererParameterInternal& params,
     return ResultSuccess;
 }
 
+namespace {
+
+/// Calls func with the state of an effect whose state owns memory outside the work buffer.
+template <typename Func>
+void WithOwningState(EffectInfoBase& info, Func&& func) {
+    u8* const buffer = info.GetStateBuffer();
+    switch (info.GetType()) {
+    case EffectInfoBase::Type::Delay:
+        func(*reinterpret_cast<DelayInfo::State*>(buffer));
+        break;
+    case EffectInfoBase::Type::Reverb:
+        func(*reinterpret_cast<ReverbInfo::State*>(buffer));
+        break;
+    case EffectInfoBase::Type::I3dl2Reverb:
+        func(*reinterpret_cast<I3dl2ReverbInfo::State*>(buffer));
+        break;
+    case EffectInfoBase::Type::LightLimiter:
+        func(*reinterpret_cast<LightLimiterInfo::State*>(buffer));
+        break;
+    default:
+        break;
+    }
+}
+
+} // Anonymous namespace
+
+void System::CaptureHostState(Core::SaveState::HostCapture& capture) {
+    // The work buffer holds the voices, mixes, effects, sinks, splitters and memory pools, and
+    // this object holds the spans into it and the counters. Both are taken as bytes: the game's
+    // next update request must fit them. Call it at a stop point, where the audio render thread
+    // is held and no request is in progress, so nobody holds `lock`.
+    //
+    // Free the delay lines before loading the work buffer. The next render command
+    // rebuilds each effect from its parameters. The sound in the delay lines is lost.
+    capture.OnLoad([this] {
+        for (u32 index = 0; index < effect_context.GetCount(); index++) {
+            WithOwningState(effect_context.GetInfo(index), [](auto& state) { state = {}; });
+        }
+    });
+    // The members of this object that belong to the host process: the two references at its
+    // start, the bit vectors of the mix graph, two owning pointers, the event and the lock.
+    // The performance manager's implementation is not one of them: a file with no
+    // performance frames has null there, and that null must come back.
+    const auto host_member = [&capture](void* at, size_t size) { capture.HostMember(at, size); };
+    host_member(this, static_cast<size_t>(reinterpret_cast<const u8*>(std::addressof(initialized)) -
+                                          reinterpret_cast<const u8*>(this)));
+    mix_context.ForEachHostMember(host_member);
+    capture.HostMember(command_processing_time_estimator);
+    capture.HostMember(terminate_event);
+    capture.HostMember(lock);
+    capture.HostMember(workbuffer);
+    capture.Object(*this);
+    capture.Raw(workbuffer.get(), workbuffer_size);
+    capture.OnLoad([this] {
+        for (u32 index = 0; index < effect_context.GetCount(); index++) {
+            auto& info = effect_context.GetInfo(index);
+            // The bytes are the file's, with words of this machine where the file had
+            // pointers: no object that a destructor may see.
+            WithOwningState(info, [&info](auto& state) {
+                std::construct_at(std::addressof(state));
+                MarkEffectStateNew(info);
+            });
+        }
+    });
+    // The scratch bits of the mix graph's sort are this machine's vectors, and the count of
+    // nodes is the file's after a load from a file.
+    capture.OnLoad([this] { mix_context.SizeNodeScratchAfterLoad(); });
+    // The mix graph's edges are their own allocation too. It never changes its size.
+    capture.Copy(mix_context.Edges());
+    // The command list in the work buffer is the save's after a load. The render thread must
+    // not go on at the place where it stopped in the list of the time before the load: the next
+    // tick makes a new list.
+    capture.State([] { return u32{}; },
+                  [this](const u32&) { audio_renderer.ClearRemainCommandCount(session_id); });
+}
+
 void System::Finalize() {
     if (!initialized) {
         return;
     }
-
     if (active) {
         Stop();
+    }
+    // A mark of a save state load must not stay with the address of this system's effects. After
+    // Stop: no command list is made from here on.
+    for (u32 index = 0; index < effect_context.GetCount(); index++) {
+        ClearEffectStateNew(effect_context.GetInfo(index));
     }
 
     applet_resource_user_id = 0;

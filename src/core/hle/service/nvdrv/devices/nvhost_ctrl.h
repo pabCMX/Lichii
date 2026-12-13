@@ -197,6 +197,10 @@ private:
     EventInterface& events_interface;
     NvCore::Container& core;
     NvCore::SyncpointManager& syncpoint_manager;
+    /// The file descriptor that the game opened this device with. It is in the names of the
+    /// device's events: every open device makes its events through one context, and the game
+    /// knows a device by this number.
+    DeviceFD device_fd{};
 };
 
 } // namespace Service::Nvidia::Devices

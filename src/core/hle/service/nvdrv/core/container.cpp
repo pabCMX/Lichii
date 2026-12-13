@@ -12,6 +12,7 @@
 #include "core/hle/service/nvdrv/core/syncpoint_manager.h"
 #include "core/hle/service/nvdrv/devices/nx2_stub_device.h"
 #include "core/memory.h"
+#include "core/savestate/host_capture.h"
 #include "video_core/host1x/host1x.h"
 
 namespace Service::Nvidia::NvCore {
@@ -157,6 +158,16 @@ Container::Host1xDeviceFileData& Container::Host1xDeviceFile() {
 
 const Container::Host1xDeviceFileData& Container::Host1xDeviceFile() const {
     return impl->device_file_data;
+}
+
+void Container::CaptureHostState(Core::SaveState::HostCapture& capture) {
+    impl->manager.CaptureHostState(capture);
+    std::scoped_lock lk(impl->session_guard);
+    for (Session& session : impl->sessions) {
+        if (session.mapper) {
+            session.mapper->CaptureHostState(capture);
+        }
+    }
 }
 
 SyncpointManager& Container::GetSyncpointManager() {

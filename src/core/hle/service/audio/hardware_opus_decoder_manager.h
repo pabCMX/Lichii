@@ -6,12 +6,12 @@
 #pragma once
 
 #include "audio_core/opus/decoder_manager.h"
+#include "core/hle/service/audio/hardware_opus_decoder.h"
 #include "core/hle/service/cmif_types.h"
 #include "core/hle/service/service.h"
 
 namespace Service::Audio {
 
-class IHardwareOpusDecoder;
 class IClientSession;
 class HardwareAudioCodecTags;
 
@@ -25,6 +25,12 @@ public:
     explicit IHardwareOpusDecoderManager(Core::System& system_);
     ~IHardwareOpusDecoderManager() override;
     Result GetClientSession(Out<SharedPointer<IClientSession>> out_client);
+
+    /// A decoder made from `setup`, for a load of a save state from a file. The decoder
+    /// keeps its buffer on the host, so it needs no transfer memory. Null when it cannot be
+    /// made (the hardware takes at most 24 decoders).
+    [[nodiscard]] std::shared_ptr<IHardwareOpusDecoder> Remake(
+        const IHardwareOpusDecoder::Setup& setup);
 
 private:
     void GetClientSessionRequest(HLERequestContext& ctx);

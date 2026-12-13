@@ -12,6 +12,7 @@
 #include "common/common_types.h"
 #include "core/hle/kernel/k_auto_object.h"
 #include "core/hle/result.h"
+#include "core/savestate/host_only.h"
 #include "hid_core/hid_types.h"
 #include "hid_core/resources/ring_lifo.h"
 
@@ -267,6 +268,13 @@ private:
     Core::HID::HIDCore& hid_core;
     std::mutex mutex;
     std::unordered_map<u64, Session> sessions;
+    Core::SaveState::HostOnlyCheck host_only{[this]() -> std::optional<std::string> {
+        std::scoped_lock lock{mutex};
+        if (sessions.empty()) {
+            return std::nullopt;
+        }
+        return "the game uses a Joy-Con 2 as a mouse";
+    }};
 };
 
 } // namespace Service::HID

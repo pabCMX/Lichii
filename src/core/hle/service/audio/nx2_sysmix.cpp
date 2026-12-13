@@ -23,6 +23,7 @@
 #include "core/hle/service/audio/nx2_sysmix.h"
 #include "core/hle/service/kernel_helpers.h"
 #include "core/memory.h"
+#include "core/savestate/host_capture.h"
 
 namespace Service::Audio {
 namespace {
@@ -41,7 +42,7 @@ struct SysmixOutput::Impl {
     Impl(Core::System& system_, Kernel::KProcess& process_, AudioCore::Sink::Sink& sink_, u32 id_,
          u64 buffer_, u64 size_, u32 creation_flags_, bool input_)
         : system{system_}, process{system.Kernel(), &process_}, sink{sink_},
-          context{system, "sysmix"}, id{id_}, buffer{buffer_}, size{size_},
+          context{system, fmt::format("sysmix {}", id_)}, id{id_}, buffer{buffer_}, size{size_},
           creation_flags{creation_flags_}, input_stream{input_} {
         state_event = context.CreateEvent("sysmix state");
         data_event = context.CreateEvent("sysmix data");
@@ -562,6 +563,13 @@ Kernel::KReadableEvent* SysmixOutput::GetDataEvent() {
 SysmixOutputCounters SysmixOutput::GetCounters() const {
     std::scoped_lock lock{impl->mutex};
     return impl->counters;
+}
+
+void SysmixOutput::CaptureHostState(Core::SaveState::HostCapture& capture) {
+    auto& p = *impl;
+    std::scoped_lock lock{p.mutex};
+    capture.Copy(p.channels, p.format, p.frame_bytes, p.slots, p.consumer, p.data_mode, p.threshold,
+                 p.gain, p.open, p.engaged, p.faulted, p.counters);
 }
 
 bool SysmixOutput::IsOwnedBy(const Kernel::KProcess* process) const {

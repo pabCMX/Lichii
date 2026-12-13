@@ -8,9 +8,11 @@
 #include "audio_core/adsp/adsp.h"
 #include "audio_core/audio_core.h"
 #include "audio_core/renderer/system_manager.h"
+#include "common/scope_exit.h"
 #include "common/thread.h"
 #include "core/core.h"
 #include "core/core_timing.h"
+#include "core/savestate/manager.h"
 
 namespace AudioCore::Renderer {
 
@@ -28,7 +30,15 @@ void SystemManager::InitializeUnsafe() {
         thread = std::jthread([this](std::stop_token stop_token) {
             Common::SetCurrentThreadName("AudioRenderSystemManager");
             Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
+            // A save state stop holds this thread here, so the renderer writes no guest memory
+            // and signals no event while the machine is stopped.
+            auto& gate = core.SaveStates().Gate();
+            gate.EnterLoop("audio renderer");
+            SCOPE_EXIT {
+                gate.LeaveLoop();
+            };
             while (active && !stop_token.stop_requested()) {
+                gate.Pass();
                 {
                     std::scoped_lock l{mutex1};
                     for (auto system : systems)

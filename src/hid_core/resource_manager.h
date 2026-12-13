@@ -9,6 +9,10 @@ namespace Core {
 class System;
 }
 
+namespace Core::SaveState {
+class HostCapture;
+}
+
 namespace Core::HID {
 struct FirmwareVersion;
 struct VibrationDeviceHandle;
@@ -62,6 +66,10 @@ public:
     ~ResourceManager();
 
     void Initialize();
+
+    /// HID's part of a save state: after a load from a file the shared memory addresses of
+    /// the applets are taken from their kernel objects again.
+    void CaptureHostState(Core::SaveState::HostCapture& capture);
 
     std::shared_ptr<AppletResource> GetAppletResource() const;
     std::shared_ptr<CaptureButton> GetCaptureButton() const;

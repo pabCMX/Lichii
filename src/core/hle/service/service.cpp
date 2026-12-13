@@ -50,7 +50,9 @@ ServiceFrameworkBase::ServiceFrameworkBase(Core::System& system_, const char* se
     , service_name{service_name_}
     , handler_invoker{handler_invoker_}
     , max_sessions{max_sessions_}
-{}
+{
+    stub_number = KernelHelpers::TakeLiveNumber(fmt::format("stub {}", service_name));
+}
 
 ServiceFrameworkBase::~ServiceFrameworkBase() {
     // Wait for other threads to release access before destroying
@@ -58,6 +60,7 @@ ServiceFrameworkBase::~ServiceFrameworkBase() {
     if (stub_event) {
         stub_context->CloseEvent(stub_event);
     }
+    KernelHelpers::GiveLiveNumber(fmt::format("stub {}", service_name), stub_number);
 }
 
 namespace {
@@ -117,7 +120,10 @@ void ServiceFrameworkBase::StubReplyEvent(HLERequestContext& ctx) {
         return;
     }
     if (!stub_event) {
-        stub_context = std::make_unique<KernelHelpers::ServiceContext>(system, service_name);
+        // The number of this object among the live objects of its service is in the name of
+        // the context: a save state knows the event by it, whenever the game asks for it.
+        stub_context = std::make_unique<KernelHelpers::ServiceContext>(
+            system, fmt::format("{}:stub{}", service_name, stub_number));
         stub_event = stub_context->CreateEvent(fmt::format("{}:StubEvent", service_name));
     }
     IPC::ResponseBuilder rb{ctx, 2 + StubZeroedWords, 1, 0};

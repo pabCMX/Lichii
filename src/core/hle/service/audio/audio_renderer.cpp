@@ -44,6 +44,10 @@ IAudioRenderer::IAudioRenderer(Core::System& system_, std::shared_ptr<Manager> m
                      applet_resource_user_id, session_id);
 }
 
+void IAudioRenderer::CaptureHostState(Core::SaveState::HostCapture& capture) {
+    impl->CaptureHostState(capture);
+}
+
 IAudioRenderer::~IAudioRenderer() {
     impl->Finalize();
     service_context.CloseEvent(rendered_event);

@@ -43,6 +43,12 @@ SharedMemoryFormat* SharedMemoryHolder::GetAddress() {
     return address;
 }
 
+void SharedMemoryHolder::RefreshAddress() {
+    if (address != nullptr) {
+        address = reinterpret_cast<SharedMemoryFormat*>(shared_memory->GetPointer());
+    }
+}
+
 Kernel::KSharedMemory* SharedMemoryHolder::GetHandle() {
     return shared_memory;
 }
