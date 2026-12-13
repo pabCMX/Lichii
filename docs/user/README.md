@@ -20,6 +20,7 @@ This handbook covers setup, configuration, storage, multiplayer and troubleshoot
 - **[Saves that aren't linked to a user](./Orphaned.md)**
 - **[Troubleshooting](./Troubleshoot.md)**
 - **[Using Amiibo](./UsingAmiibo.md)**
+- **[Save States](./SaveStates.md)**
 - **[Installing Updates & DLCs](./InstallingUpdatesDLC.md)**
 - **[Multiplayer](./Multiplayer.md)**
 
