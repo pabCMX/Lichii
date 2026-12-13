@@ -183,6 +183,22 @@ TEST_CASE("Render view counts a register written past the notes", "[nx2_render_v
     CHECK(f.maxwell3d.render_view_writes->View().regs.vertex_id_base == 7);
 }
 
+TEST_CASE("Render view takes registers and bindings written past the notes after a start over",
+          "[nx2_render_view]") {
+    // A save state load writes the registers and the bindings whole, as here, and then makes the
+    // view start over (GpuTrace::StateAccess::Rebind).
+    ViewFixture f;
+    f.DrawArrays(0, 3);
+    f.maxwell3d.regs.reg_array[ViewportScaleX] = 0x1234;
+    f.maxwell3d.state.shader_stages[4].const_buffers[1].address = 0x2000;
+    f.maxwell3d.render_view_writes->StartOver();
+    f.DrawArrays(3, 3);
+    CHECK(ViewFixture::AllNoted() == 0);
+    auto& view = f.maxwell3d.render_view_writes->View();
+    CHECK(view.regs.reg_array[ViewportScaleX] == 0x1234);
+    CHECK(view.state.shader_stages[4].const_buffers[1].address == 0x2000);
+}
+
 TEST_CASE("Render view counts a binding made past the notes", "[nx2_render_view]") {
     ViewFixture f;
     f.DrawArrays(0, 3);

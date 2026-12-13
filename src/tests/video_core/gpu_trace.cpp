@@ -8,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -25,6 +26,7 @@
 #include "video_core/host1x/syncpoint_manager.h"
 #include "video_core/memory_manager.h"
 #include "video_core/native_qmd.h"
+#include "video_core/nx2.h"
 
 namespace {
 using namespace VideoCommon::GpuTrace;
@@ -323,23 +325,48 @@ TEST_CASE("A format 1 trace's pusher and QMD state records restore",
     const Record old_qmds = StateOf(StateKind::QmdStates, -1, qmd_bytes);
     REQUIRE(StateAccess::Restore(old_qmds, 1, nullptr, channel.get(), syncpoints));
     CHECK(shared.StateCount() == 1);
+    // The mirror shadow is GPU state outside guest memory: a word that mirrored releases go
+    // beside, and the value GPU acquires read there over the guest word.
+    constexpr u64 region = 0x2106027000;
+    constexpr u64 diverted = 0x80001010;
+    auto& shadow = Tegra::Nx2MirrorShadow::Get();
+    Tegra::Nx2ClearSemaphoreRegions();
+    Tegra::Nx2AddSemaphoreRegion(region);
+    shadow.NoteDirectRelease(diverted, region + 0x10);
+    shadow.Set(diverted, 7, 3);
     {
         Writer writer{path};
         REQUIRE(writer.IsOpen());
         StateAccess::CaptureGlobals(writer, channel.get(), syncpoints);
         REQUIRE(writer.Finish());
     }
+    Tegra::Nx2ClearSemaphoreRegions();
+    REQUIRE_FALSE(shadow.Diverts(diverted));
     std::vector<u8> captured;
     {
         Reader reader{path};
         while (const auto record = reader.Next()) {
-            if (record->type == RecordType::State &&
-                record->As<StateRecord>().kind == static_cast<u32>(StateKind::QmdStates)) {
+            if (record->type != RecordType::State) {
+                continue;
+            }
+            const u32 kind = record->As<StateRecord>().kind;
+            if (kind == static_cast<u32>(StateKind::QmdStates)) {
                 captured.assign(record->payload.begin() + sizeof(StateRecord),
                                 record->payload.end());
             }
+            // In the order of the file: the restore of the regions clears the shadow, so its
+            // record comes after theirs.
+            if (kind == static_cast<u32>(StateKind::SemaphoreRegions) ||
+                kind == static_cast<u32>(StateKind::MirrorShadow)) {
+                REQUIRE(StateAccess::Restore(*record, FormatVersion, nullptr, channel.get(),
+                                             syncpoints));
+            }
         }
     }
+    CHECK(Tegra::Nx2IsSemaphoreRegion(region));
+    CHECK(shadow.Diverts(diverted));
+    CHECK(shadow.Read(diverted, 3) == std::optional<u32>{7});
+    Tegra::Nx2ClearSemaphoreRegions();
     REQUIRE(captured.size() == sizeof(address) + state.size());
     CHECK(std::memcmp(captured.data(), &address, sizeof(address)) == 0);
     // The padding byte is the compiler's.
@@ -371,4 +398,119 @@ TEST_CASE("The GPU trace file trigger follows a switch set after static initiali
     set_switch("");
     VideoCommon::GpuTrace::ReadSwitch();
     CHECK_FALSE(VideoCommon::GpuTrace::g_file_trigger);
+}
+
+// A save state's Pusher record ends with the state of a channel that waits at an acquire
+// (StateAccess::CaptureChannel with `waiting`), and a restore puts the wait back. A GPU trace
+// records no wait: its replay starts from a channel that waits for nothing.
+TEST_CASE("A save state's pusher record carries a channel's wait, a trace's does not",
+          "[video_core][gpu_trace][savestate]") {
+    ScopedSystemTestContext context;
+    Core::System system;
+    Tegra::MemoryManager memory_manager{system};
+    Tegra::Host1x::SyncpointManager syncpoints;
+    const auto make_channel = [&] {
+        auto channel = std::make_unique<Tegra::Control::ChannelState>(0);
+        channel->memory_manager = &memory_manager;
+        channel->Init(system, 0);
+        return channel;
+    };
+    const auto waiting = make_channel();
+    auto& pusher = waiting->payload->dma_pusher;
+    Tegra::CommandList list{1};
+    list.command_lists[0].addr.Assign(0x1000);
+    list.command_lists[0].size.Assign(4);
+    pusher.Push(std::move(list));
+    pusher.puller.RestoreAcquire(pusher, {.address = 0x2000, .value = 3, .operation = 1});
+
+    const Tests::TempDir directory{"lichii-gpu-trace-waiting"};
+    // The Pusher record of a capture, with or without the wait.
+    const auto pusher_record = [&](bool with_wait) {
+        const auto path = directory / (with_wait ? "state.lxtrace" : "trace.lxtrace");
+        {
+            Writer writer{path};
+            REQUIRE(writer.IsOpen());
+            StateAccess::CaptureChannel(writer, *waiting, with_wait);
+            REQUIRE(writer.Finish());
+        }
+        Reader reader{path};
+        while (auto record = reader.Next()) {
+            if (record->type == RecordType::State &&
+                record->As<StateRecord>().kind == static_cast<u32>(StateKind::Pusher)) {
+                return std::move(*record);
+            }
+        }
+        FAIL("no Pusher record");
+        return Record{};
+    };
+
+    const auto restored = make_channel();
+    auto& restored_pusher = restored->payload->dma_pusher;
+    REQUIRE(StateAccess::Restore(pusher_record(true), FormatVersion, restored.get(),
+                                 restored.get(), syncpoints));
+    REQUIRE(restored_pusher.puller.HasPendingAcquire());
+    const auto wait = restored_pusher.puller.PendingAcquireWait();
+    REQUIRE(wait.has_value());
+    CHECK(wait->address == 0x2000);
+    CHECK(wait->value == 3);
+    CHECK(wait->operation == 1);
+    REQUIRE(restored_pusher.dma_pushbuffer.size() == 1);
+    CHECK(restored_pusher.dma_pushbuffer.front().command_lists[0].addr == 0x1000);
+    // A list with no submit-time copies (EDEN_NX2_PB_SNAPSHOT=0, or a channel before Switch 2
+    // mode) reads its words from memory when parsed, and so does the restored one.
+    CHECK(restored_pusher.dma_pushbuffer.front().submitted_offsets.empty());
+
+    const auto replayed = make_channel();
+    REQUIRE(StateAccess::Restore(pusher_record(false), FormatVersion, replayed.get(),
+                                 replayed.get(), syncpoints));
+    CHECK_FALSE(replayed->payload->dma_pusher.puller.HasPendingAcquire());
+    CHECK(replayed->payload->dma_pusher.dma_pushbuffer.empty());
+}
+
+// The pusher keeps a copy of Fermi2D's destination surface registers for its own checks
+// (DmaPusher::ShadowEngineMethod). A restore of the engine's registers sets the copy too.
+TEST_CASE("A Fermi2D state record also restores the pusher's copy of the destination",
+          "[video_core][gpu_trace][savestate]") {
+    ScopedSystemTestContext context;
+    Core::System system;
+    Tegra::MemoryManager memory_manager{system};
+    Tegra::Host1x::SyncpointManager syncpoints;
+    const auto make_channel = [&] {
+        auto channel = std::make_unique<Tegra::Control::ChannelState>(0);
+        channel->memory_manager = &memory_manager;
+        channel->Init(system, 0);
+        return channel;
+    };
+    const auto saved = make_channel();
+    auto& dst = saved->payload->fermi_2d.regs.dst;
+    dst.width = 640;
+    dst.height = 360;
+    dst.addr_lower = 0x40000;
+
+    const Tests::TempDir directory{"lichii-gpu-trace-fermi2d"};
+    const auto path = directory / "state.lxtrace";
+    {
+        Writer writer{path};
+        REQUIRE(writer.IsOpen());
+        StateAccess::CaptureChannel(writer, *saved);
+        REQUIRE(writer.Finish());
+    }
+    const auto restored = make_channel();
+    Reader reader{path};
+    bool found = false;
+    while (const auto record = reader.Next()) {
+        if (record->type == RecordType::State &&
+            record->As<StateRecord>().kind == static_cast<u32>(StateKind::Fermi2D)) {
+            REQUIRE(StateAccess::Restore(*record, FormatVersion, restored.get(), restored.get(),
+                                         syncpoints));
+            found = true;
+        }
+    }
+    REQUIRE(found);
+    const auto& copy = restored->payload->dma_pusher.fermi2d_dst_registers;
+    Tegra::Engines::Fermi2D::Surface restored_dst;
+    std::memcpy(&restored_dst, copy.data(), sizeof(restored_dst));
+    CHECK(restored_dst.width == 640);
+    CHECK(restored_dst.height == 360);
+    CHECK(restored_dst.Address() == 0x40000);
 }

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <optional>
+#include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -100,4 +102,34 @@ TEST_CASE("Nx2SemaphoreMirror finds every region, past the first 32", "[video_co
     CHECK(Tegra::Nx2SemaphoreMirror(start(count - 2) + 0x1010) == start(count - 2) + 0x10);
     Tegra::Nx2ClearSemaphoreRegions();
     CHECK(Tegra::Nx2SemaphoreMirror(start(40) + 0x1010) == 0);
+}
+
+TEST_CASE("Nx2MirrorShadow: a saved table reads as before once it is loaded", "[video_core][nx2]") {
+    constexpr u64 region = 0x2106027000;
+    constexpr u64 first = 0x80001000;
+    constexpr u64 second = 0x80001040;
+    auto& shadow = Tegra::Nx2MirrorShadow::Get();
+    Tegra::Nx2ClearSemaphoreRegions();
+    Tegra::Nx2AddSemaphoreRegion(region);
+    shadow.NoteDirectRelease(first, region);
+    shadow.NoteDirectRelease(second, region + 0x40);
+    shadow.Set(first, 9, 4);
+
+    const auto saved = shadow.Save();
+    CHECK(saved.direct_words == std::vector<u64>{first, second});
+    REQUIRE(saved.words.size() == 1);
+    shadow.Clear();
+    REQUIRE_FALSE(shadow.Diverts(first));
+
+    shadow.Load(saved);
+    CHECK(shadow.Diverts(first));
+    CHECK(shadow.Diverts(second));
+    CHECK(shadow.Read(first, 4) == std::optional<u32>{9});
+    // A word with no mirrored value has none after the load.
+    CHECK_FALSE(shadow.Read(second, 4).has_value());
+    // An empty table loads as one: nothing is diverted.
+    shadow.Load({});
+    CHECK_FALSE(shadow.Diverts(first));
+    CHECK_FALSE(shadow.Read(first, 4).has_value());
+    Tegra::Nx2ClearSemaphoreRegions();
 }

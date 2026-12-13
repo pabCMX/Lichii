@@ -190,3 +190,60 @@ TEST_CASE("CoreTiming[BasicOrderNoPausing]", "[core]") {
     printf("HostTimer No Pausing Timer Time: %.3f %.6f\n", timer_time / 1000.f,
            timer_time / 1000000.f);
 }
+
+#if defined(ARCHITECTURE_x86_64)
+TEST_CASE("CoreTiming: a guest time offset turns the inline JIT counter off", "[core][savestate]") {
+    // ConfigureInlineCntpct reads the variable at each call.
+    struct Variable {
+        std::optional<std::string> previous;
+
+        Variable() {
+            if (const char* value = std::getenv("EDEN_NX2_JIT_INLINE_CNTPCT")) {
+                previous = value;
+            }
+#ifdef _WIN32
+            _putenv_s("EDEN_NX2_JIT_INLINE_CNTPCT", "1");
+#else
+            setenv("EDEN_NX2_JIT_INLINE_CNTPCT", "1", 1);
+#endif
+        }
+        ~Variable() {
+#ifdef _WIN32
+            _putenv_s("EDEN_NX2_JIT_INLINE_CNTPCT", previous ? previous->c_str() : "");
+#else
+            if (previous) {
+                setenv("EDEN_NX2_JIT_INLINE_CNTPCT", previous->c_str(), 1);
+            } else {
+                unsetenv("EDEN_NX2_JIT_INLINE_CNTPCT");
+            }
+#endif
+        }
+    } variable;
+    Core::Timing::CoreTiming timing;
+    timing.SetMulticore(true);
+    timing.ConfigureInlineCntpct(true);
+    if (!timing.InlineCntpctMode()) {
+        SKIP("This host has no native counter, so it has no inline read");
+    }
+    timing.SetGuestTimeOffset(std::chrono::nanoseconds{1});
+    CHECK(timing.InlineCntpctMode() == nullptr);
+    // A change of the settings and the boot of another game do not turn it on again.
+    timing.RefreshInlineCntpct();
+    timing.ConfigureInlineCntpct(true);
+    CHECK(timing.InlineCntpctMode() == nullptr);
+}
+#endif
+
+TEST_CASE("CoreTiming: an event that a load put back can be unscheduled", "[core][savestate]") {
+    using namespace std::chrono_literals;
+    Core::Timing::CoreTiming timing;
+    const auto timer = Core::Timing::CreateEvent(
+        "timer", [](s64, std::chrono::nanoseconds) -> std::optional<std::chrono::nanoseconds> {
+            return std::nullopt;
+        });
+    timing.ScheduleEvent(1h, timer);
+    timing.SetPendingEvents(timing.ListPendingEvents());
+    REQUIRE(timing.ListPendingEvents().size() == 1);
+    timing.UnscheduleEvent(timer);
+    CHECK(timing.ListPendingEvents().empty());
+}

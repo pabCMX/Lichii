@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -16,6 +17,7 @@ namespace {
 using namespace std::chrono_literals;
 using Service::Nx2PresentReleaseQueue;
 using Service::Nx2PresentReleases;
+using Service::Nx2PresentReleaseState;
 constexpr u32 ReleaseId = 1;
 
 struct Fixture {
@@ -34,6 +36,23 @@ struct Fixture {
         return syncpoints.GetGuestSyncpointValue(ReleaseId);
     }
 
+    /// A queue on ReleaseId with a timer event of its own, as a session gives it.
+    std::shared_ptr<Nx2PresentReleaseQueue> MakeQueue() {
+        auto holder = std::make_shared<std::weak_ptr<Nx2PresentReleaseQueue>>();
+        auto timer = Core::Timing::CreateEvent(
+            "release", [holder](s64, std::chrono::nanoseconds)
+                           -> std::optional<std::chrono::nanoseconds> {
+                if (const auto queue = holder->lock()) {
+                    queue->OnTimer();
+                }
+                return std::nullopt;
+            });
+        auto queue =
+            std::make_shared<Nx2PresentReleaseQueue>(timing, syncpoints, ReleaseId, timer);
+        *holder = queue;
+        return queue;
+    }
+
     Core::Timing::CoreTiming timing;
     Tegra::Host1x::SyncpointManager syncpoints;
 };
@@ -41,7 +60,7 @@ struct Fixture {
 
 TEST_CASE("A present release needs both its deadline and its composite", "[nx2_present]") {
     Fixture f;
-    const auto queue = std::make_shared<Nx2PresentReleaseQueue>(f.timing, f.syncpoints, ReleaseId);
+    const auto queue = f.MakeQueue();
     REQUIRE(queue->Queue(f.timing.GetGlobalTimeNs() + 10ms) == 1U);
 
     SECTION("Composited before the deadline") {
@@ -64,7 +83,7 @@ TEST_CASE("A present release needs both its deadline and its composite", "[nx2_p
 
 TEST_CASE("Present releases stay in present order", "[nx2_present]") {
     Fixture f;
-    const auto queue = std::make_shared<Nx2PresentReleaseQueue>(f.timing, f.syncpoints, ReleaseId);
+    const auto queue = f.MakeQueue();
     const auto now = f.timing.GetGlobalTimeNs();
     REQUIRE(queue->Queue(now) == 1U);
     REQUIRE(queue->Queue(now) == 2U);
@@ -80,7 +99,7 @@ TEST_CASE("Present releases stay in present order", "[nx2_present]") {
 TEST_CASE("Present releases signal in order while another thread composites",
           "[nx2_present]") {
     Fixture f;
-    const auto queue = std::make_shared<Nx2PresentReleaseQueue>(f.timing, f.syncpoints, ReleaseId);
+    const auto queue = f.MakeQueue();
     const auto now = f.timing.GetGlobalTimeNs();
     REQUIRE(queue->Queue(now) == 1U);
     REQUIRE(queue->Queue(now) == 2U);
@@ -100,7 +119,7 @@ TEST_CASE("Present releases signal in order while another thread composites",
 TEST_CASE("A guest action on the signalling thread may composite the next release",
           "[nx2_present]") {
     Fixture f;
-    const auto queue = std::make_shared<Nx2PresentReleaseQueue>(f.timing, f.syncpoints, ReleaseId);
+    const auto queue = f.MakeQueue();
     const auto now = f.timing.GetGlobalTimeNs();
     REQUIRE(queue->Queue(now) == 1U);
     REQUIRE(queue->Queue(now) == 2U);
@@ -111,7 +130,7 @@ TEST_CASE("A guest action on the signalling thread may composite the next releas
 
 TEST_CASE("Present releases hold no more presents than the queue has slots", "[nx2_present]") {
     Fixture f;
-    const auto queue = std::make_shared<Nx2PresentReleaseQueue>(f.timing, f.syncpoints, ReleaseId);
+    const auto queue = f.MakeQueue();
     const auto now = f.timing.GetGlobalTimeNs();
     for (u32 value = 1; value <= Nx2PresentReleaseQueue::Capacity; ++value) {
         REQUIRE(queue->Queue(now) == value);
@@ -126,7 +145,7 @@ TEST_CASE("Present releases hold no more presents than the queue has slots", "[n
 
 TEST_CASE("A present holds until the newest release's deadline", "[nx2_present]") {
     Fixture f;
-    const auto queue = std::make_shared<Nx2PresentReleaseQueue>(f.timing, f.syncpoints, ReleaseId);
+    const auto queue = f.MakeQueue();
     REQUIRE(queue->RunAhead() == 0ns);
     REQUIRE(queue->Queue(f.timing.GetGlobalTimeNs() + 10ms) == 1U);
     REQUIRE(queue->RunAhead() == 10ms);
@@ -140,8 +159,7 @@ TEST_CASE("Stopping a present queue wakes only the releases still pending", "[nx
     u32 expected = 2;
     std::function<void()> late_composite;
     {
-        const auto queue =
-            std::make_shared<Nx2PresentReleaseQueue>(f.timing, f.syncpoints, ReleaseId);
+        const auto queue = f.MakeQueue();
         const auto deadline = f.timing.GetGlobalTimeNs() + 10ms;
         REQUIRE(queue->Queue(deadline) == 1U);
         REQUIRE(queue->Queue(deadline) == 2U);
@@ -173,7 +191,7 @@ TEST_CASE("A present queue continues an existing syncpoint", "[nx2_present]") {
     for (u32 i = 0; i < 7; ++i) {
         f.syncpoints.IncrementGuest(ReleaseId);
     }
-    const auto queue = std::make_shared<Nx2PresentReleaseQueue>(f.timing, f.syncpoints, ReleaseId);
+    const auto queue = f.MakeQueue();
     REQUIRE(queue->Queue(f.timing.GetGlobalTimeNs()) == 8U);
     queue->Composited(8);
     REQUIRE(f.Released() == 8U);
@@ -285,4 +303,80 @@ TEST_CASE("A closed session wakes its releases before freeing their syncpoint", 
     REQUIRE(s.released_when_freed == 1U);
     late_composite();
     REQUIRE(s.Released() == 1U);
+}
+
+TEST_CASE("A session's release queue comes back at a load in another boot", "[nx2_present]") {
+    Session saving;
+    Nx2PresentReleaseState state;
+    {
+        auto releases = saving.Releases();
+        const auto first = releases.Queue(10ms);
+        const auto second = releases.Queue(20ms);
+        REQUIRE(first.has_value());
+        REQUIRE(second.has_value());
+        first->on_composited();
+        second->on_composited();
+        // The save's stop comes before either deadline.
+        state = releases.Saved();
+    }
+    REQUIRE(state.queue.has_value());
+    REQUIRE(state.queue->first.timer_armed == 1U);
+    REQUIRE(state.queue->second.size() == 2);
+
+    // Another boot: its own clock, syncpoints and session, which has queued nothing. The
+    // syncpoint has the value of the save, as nvdrv's and Host1x's parts of the state give it.
+    Session loading;
+    {
+        auto releases = loading.Releases();
+        releases.Load(state);
+        // The state's core timing event of the session's type, as the load schedules it.
+        loading.timing.ScheduleEvent(
+            std::chrono::nanoseconds{state.queue->second.front().deadline_ns}, releases.Timer(),
+            true);
+        // The load itself schedules none: the state's event is the only one of the type.
+        const auto pending = loading.timing.ListPendingEvents();
+        REQUIRE(std::ranges::count(pending, releases.Timer(),
+                                   &Core::Timing::CoreTiming::PendingEvent::type) == 1);
+        loading.timing.Advance();
+        REQUIRE(loading.Released() == 0U);
+        REQUIRE(releases.RunAhead() > 0ns);
+        loading.Advance();
+        REQUIRE(loading.Released() == 2U);
+        REQUIRE(releases.RunAhead() == 0ns);
+
+        // The next present goes on with the state's syncpoint and values.
+        const auto next = releases.Queue(0ns);
+        REQUIRE(next.has_value());
+        REQUIRE(next->id == ReleaseId);
+        REQUIRE(next->value == 3U);
+        next->on_composited();
+        REQUIRE(loading.Released() == 3U);
+        REQUIRE(loading.allocations == 0);
+    }
+    REQUIRE(loading.freed == std::vector<u32>{ReleaseId});
+}
+
+TEST_CASE("A load drops the release queue of this boot without a signal", "[nx2_present]") {
+    Session s;
+    {
+        auto releases = s.Releases();
+        const auto release = releases.Queue(10ms);
+        REQUIRE(release.has_value());
+        release->on_composited();
+        // A state from before the session queued anything.
+        releases.Load(Nx2PresentReleaseState{});
+        s.Advance();
+        release->on_composited();
+        REQUIRE(s.Released() == 0U);
+        REQUIRE(releases.RunAhead() == 0ns);
+        REQUIRE(s.freed.empty());
+
+        // The next present takes a syncpoint again.
+        const auto next = releases.Queue(0ns);
+        REQUIRE(next.has_value());
+        REQUIRE(s.allocations == 2);
+        next->on_composited();
+        REQUIRE(s.Released() == 1U);
+    }
+    REQUIRE(s.freed == std::vector<u32>{ReleaseId});
 }

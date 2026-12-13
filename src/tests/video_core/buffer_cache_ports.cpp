@@ -304,6 +304,28 @@ struct OwedRuntime : Runtime {
     bool Nx2Owes(DAddr address, u64 size) const {
         return owed.Overlaps(address, size);
     }
+    size_t Nx2OwedCount() const {
+        return owed.Count();
+    }
+    /// An inline QMD at `address` whose grid word `index` holds a placeholder, and the word that
+    /// its slot holds.
+    void HoldQmdGrid(DAddr address, u32 index, u32 real) {
+        qmd_grids[address][index] = real;
+    }
+    template <typename ReadWord, typename Land>
+    size_t Nx2LandQmdGrids(ReadWord&& read, Land&& land) {
+        const size_t count = qmd_grids.size();
+        for (const auto& [address, grid] : std::exchange(qmd_grids, {})) {
+            for (const auto& [index, real] : grid) {
+                const DAddr word = address + index * sizeof(u32);
+                REQUIRE(land(word, read(word), real));
+            }
+        }
+        return count;
+    }
+    size_t Nx2ForgetQmdGrids() {
+        return std::exchange(qmd_grids, {}).size();
+    }
     void Nx2ForgetOwed(DAddr address, u64 size) {
         std::vector<Word> taken;
         owed.Take(address, size, taken);
@@ -346,6 +368,7 @@ struct OwedRuntime : Runtime {
 
     Tegra::Nx2ListIndirect::OwedWords owed;
     std::map<DAddr, u32> reals;
+    std::map<DAddr, std::map<u32, u32>> qmd_grids;
 };
 
 struct OwedPolicy : Policy {
@@ -1466,6 +1489,24 @@ TEST_CASE("Read downloads stay GPU-modified until the reading thread writes them
     REQUIRE(f.runtime.host_read_waits == 1);
 }
 
+TEST_CASE("A save state lands the read downloads that the host GPU completed", "[buffer_ports]") {
+    Fixture f;
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    std::ranges::fill(Access::Get(*f.cache, id).bytes, 0x12);
+    Access::Dirty(*f.cache, 0x20000, 0x1000);
+    f.cache->DownloadMemoryForRead(0x20000, 0x1000);
+    REQUIRE(VideoCore::g_read_downloads == 1);
+    // The host GPU has not run the copy yet: nothing lands, and the caller hears of it.
+    REQUIRE_FALSE(f.cache->LandReadDownloads());
+    REQUIRE(f.bytes[0x10000] == 0);
+    f.runtime.Complete(f.runtime.submitted_tick);
+    REQUIRE(f.cache->LandReadDownloads());
+    REQUIRE(VideoCore::g_read_downloads == 0);
+    REQUIRE(f.bytes[0x10000] == 0x12);
+    REQUIRE(f.bytes[0x10fff] == 0x12);
+    REQUIRE_FALSE(Access::Pending(*f.cache, 0x20000, 0x1000));
+}
+
 TEST_CASE("Read downloads keep CPU writes made while they were on their way", "[buffer_ports]") {
     Fixture f;
     const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
@@ -1637,6 +1678,40 @@ TEST_CASE("List words: a DMA copy gets owed words as the host GPU has them",
     CHECK(f.Guest(0x10300) == 0x9abc5678);
     CHECK(f.Host(0x10300) == 0x9abc5678);
     CHECK_FALSE(f.runtime.Nx2Owes(0x10000, 0x10000));
+}
+
+TEST_CASE("List words: a save state's save lands the owed words and its load drops them",
+          "[video_core][buffer_ports]") {
+    OwedFixture f;
+    constexpr u32 placeholder = 0xf1a90004;
+    constexpr u32 real = 0x12345678;
+    constexpr DAddr qmd = 0x14000;
+    constexpr u32 grid_x = 12;
+    const auto write_guest = [&](DAddr address, u32 value) {
+        std::memcpy(f.bytes + (address - 0x10000), &value, sizeof(value));
+    };
+    // A save: the memory image is read from guest memory after the buffer drop, so the words
+    // must be there and not their placeholders. The same for the grid of an inline QMD.
+    f.Owe(0x10100, placeholder, real);
+    f.Owe(0x18000, placeholder + 1, real + 1);
+    write_guest(qmd + grid_x * 4, placeholder + 4);
+    f.runtime.HoldQmdGrid(qmd, grid_x, 77);
+    CHECK(f.cache->DropAllBuffers(true) == std::pair<size_t, size_t>{2, 1});
+    CHECK(f.Guest(0x10100) == real);
+    CHECK(f.Guest(0x18000) == real + 1);
+    CHECK(f.Guest(qmd + grid_x * 4) == 77);
+    CHECK(f.runtime.Nx2OwedCount() == 0);
+    // A load: what was owed since the time before the load must not land in the state's memory.
+    // The buffer is gone, so only guest memory holds the placeholders.
+    write_guest(0x10100, placeholder);
+    write_guest(qmd + grid_x * 4, placeholder + 4);
+    f.runtime.Owe(0x10100, placeholder, real);
+    f.runtime.HoldQmdGrid(qmd, grid_x, 77);
+    CHECK(f.cache->DropAllBuffers(false) == std::pair<size_t, size_t>{1, 1});
+    CHECK(f.Guest(0x10100) == placeholder);
+    CHECK(f.Guest(qmd + grid_x * 4) == placeholder + 4);
+    CHECK(f.runtime.Nx2OwedCount() == 0);
+    CHECK(f.cache->DropAllBuffers(true) == std::pair<size_t, size_t>{0, 0});
 }
 
 TEST_CASE("List words: a host GPU write over part of an owed word downloads all of it",
@@ -3270,6 +3345,18 @@ TEST_CASE("A command list page is copied again after a DMA copy of data no GPU w
     f.Work([&] { REQUIRE(f.cache->DMACopy(0x104000, ListPageFixture::PageGpu, 0x20)); });
     REQUIRE(f.bytes[0x8000] == 7);
     REQUIRE(f.CopyHolds(ListPageFixture::Page, 7));
+}
+
+TEST_CASE("A save state load reads a command list page from guest memory and not from its copy",
+          "[buffer_ports]") {
+    ListPageFixture f;
+    f.Dispatch(ListPageFixture::Page, 0x20, 3);
+    REQUIRE(f.CopyHolds(ListPageFixture::Page, 3));
+
+    f.cache->DropAllBuffers(false);
+    std::array<u8, 0x20> out{};
+    REQUIRE(f.cache->Nx2ReadListCopy(ListPageFixture::Page, out, true) ==
+            KeepCache::Nx2ListRead::Synced);
 }
 
 TEST_CASE("A command list page is copied again after a DMA clear", "[buffer_ports]") {

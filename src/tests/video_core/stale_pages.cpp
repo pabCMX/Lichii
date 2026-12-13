@@ -108,3 +108,27 @@ TEST_CASE("StalePages ignores addresses past its bound", "[video_core][texture_c
     REQUIRE(marked.runs.empty());
     REQUIRE_FALSE(stale.IsAll(u64{1} << 40, Page));
 }
+
+TEST_CASE("NativeOrderRanges marked again from its runs is the same set",
+          "[video_core][texture_cache]") {
+    // A save state keeps the native order ranges as runs and marks them again at a load.
+    VideoCommon::NativeOrderRanges ranges;
+    const auto ignore = [](u64, u64) {};
+    ranges.Mark(4 * Page, 3 * Page, ignore);
+    ranges.Mark(64 * Page + 0x100, 0x200, ignore);
+    ranges.Mark(70 * Page, Page + 0x80, ignore);
+    const Runs runs = ranges.Runs();
+    CHECK(runs == Runs{{4 * Page, 3 * Page},
+                       {64 * Page + 0x100, 0x200},
+                       {70 * Page, Page},
+                       {71 * Page, 0x80}});
+
+    VideoCommon::NativeOrderRanges restored;
+    for (const auto& [addr, size] : runs) {
+        restored.Mark(addr, size, ignore);
+    }
+    CHECK(restored.Runs() == runs);
+    CHECK(restored.Any(64 * Page + 0x180, 4));
+    CHECK_FALSE(restored.Any(64 * Page, 0x100));
+    CHECK_FALSE(restored.Any(71 * Page + 0x80, 4));
+}
