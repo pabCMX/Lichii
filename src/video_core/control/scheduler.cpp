@@ -96,6 +96,47 @@ bool Scheduler::WaitsForListCopy() const {
     });
 }
 
+std::vector<SuspendedChannelView> Scheduler::DescribeSuspended() const {
+    std::vector<SuspendedChannelView> views;
+    views.reserve(pending_channels.size());
+    for (const auto& state : pending_channels) {
+        views.push_back(state->payload->dma_pusher.DescribeSuspension());
+    }
+    return views;
+}
+
+std::vector<s32> Scheduler::SuspendedOrder() const {
+    std::vector<s32> order;
+    order.reserve(pending_channels.size());
+    for (const auto& state : pending_channels) {
+        order.push_back(state->bind_id);
+    }
+    return order;
+}
+
+void Scheduler::ForgetSuspended() {
+    pending_channels.clear();
+    any_pending.store(false, std::memory_order_release);
+}
+
+void Scheduler::MarkSuspended(s32 bind_id) {
+    std::shared_ptr<ChannelState> state;
+    {
+        std::scoped_lock lk{scheduling_guard};
+        const auto it = channels.find(bind_id);
+        if (it == channels.end()) {
+            return;
+        }
+        state = it->second;
+    }
+    if (!state->payload->dma_pusher.HasPendingAcquire() ||
+        std::ranges::find(pending_channels, state) != pending_channels.end()) {
+        return;
+    }
+    pending_channels.push_back(std::move(state));
+    any_pending.store(true, std::memory_order_release);
+}
+
 void Scheduler::DeclareChannel(std::shared_ptr<ChannelState> new_channel) {
     s32 channel = new_channel->bind_id;
     std::unique_lock lk(scheduling_guard);

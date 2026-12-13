@@ -104,6 +104,10 @@ public:
         scheduler.RequestGpuBusySample();
     }
 
+    [[nodiscard]] bool WaitPresent(std::chrono::milliseconds limit) override {
+        return present_manager.WaitPresentFor(limit);
+    }
+
     [[nodiscard]] std::optional<double> GetGpuBusyMs() const override {
         return scheduler.GpuBusyMs();
     }

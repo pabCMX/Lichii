@@ -43,6 +43,13 @@ enum class StateKind : u32 {
     SemaphoreRegions = 10,
     /// Per channel, Switch 1 only: the 3D engine's uploaded macro code and its bind table.
     Macros = 11,
+    /// Switch 2: the semaphore words that get no mirrored releases (Nx2DirectReleaseWords). After
+    /// SemaphoreRegions, whose restore clears them.
+    DirectReleaseWords = 12,
+    /// Save states only: the device ranges whose bytes are in the native GOB order with no image
+    /// over them (the texture cache's native order pages). VideoCore::SaveState puts them back at
+    /// a load; a trace's restore skips the record.
+    NativeOrderPages = 13,
 };
 
 /// Reads and writes the GPU state a replay needs that isn't in memory. Every engine it reads
@@ -50,8 +57,11 @@ enum class StateKind : u32 {
 struct StateAccess {
     /// Writes the State records of one channel. Call on the thread that owns the engines, with
     /// the channel at a command boundary (no macro call or upload in flight, the split's front
-    /// handed back).
-    static void CaptureChannel(Writer& writer, Tegra::Control::ChannelState& channel);
+    /// handed back). With `waiting`, a save state's: the Pusher record ends with the state of a
+    /// channel that waits at an acquire (DmaPusher::SaveWaitingState), when it waits. A build
+    /// without it finds bytes left in the record and refuses the load.
+    static void CaptureChannel(Writer& writer, Tegra::Control::ChannelState& channel,
+                               bool waiting = false);
     /// Writes the State records shared by every channel.
     static void CaptureGlobals(Writer& writer, Tegra::Control::ChannelState* any_channel,
                                Tegra::Host1x::SyncpointManager& syncpoints);

@@ -22,6 +22,7 @@
 #include "video_core/native_qmd.h"
 #include "video_core/nx2.h"
 #include "video_core/nx2_fast_draw.h"
+#include "video_core/nx2_render_view.h"
 #include "video_core/rasterizer_interface.h"
 
 namespace VideoCommon::GpuTrace {
@@ -157,7 +158,7 @@ void StateAccess::Settle(ChannelState& channel) {
     }
 }
 
-void StateAccess::CaptureChannel(Writer& writer, ChannelState& channel) {
+void StateAccess::CaptureChannel(Writer& writer, ChannelState& channel, bool waiting) {
     auto& payload = *channel.payload;
     const s32 id = channel.bind_id;
     {
@@ -176,6 +177,12 @@ void StateAccess::CaptureChannel(Writer& writer, ChannelState& channel) {
         bytes.Put(pusher.inline_to_memory_registers);
         bytes.Put(pusher.puller.regs);
         bytes.Put(pusher.puller.bound_engines);
+        if (waiting) {
+            if (const auto state = pusher.SaveWaitingState()) {
+                bytes.Put(static_cast<u64>(state->size()));
+                bytes.data.insert(bytes.data.end(), state->begin(), state->end());
+            }
+        }
         Emit(writer, StateKind::Pusher, id, bytes);
     }
     {
@@ -256,6 +263,14 @@ void StateAccess::CaptureGlobals(Writer& writer, ChannelState* any_channel,
         }
         Emit(writer, StateKind::SemaphoreRegions, -1, bytes);
     }
+    {
+        // After SemaphoreRegions: its restore clears the words (Nx2ClearSemaphoreRegions).
+        Bytes bytes;
+        for (const u64 word : Tegra::Nx2DirectReleaseWords::Get().Save()) {
+            bytes.Put(word);
+        }
+        Emit(writer, StateKind::DirectReleaseWords, -1, bytes);
+    }
 }
 
 bool StateAccess::Restore(const Record& record, u32 version, ChannelState* channel,
@@ -298,9 +313,22 @@ bool StateAccess::Restore(const Record& record, u32 version, ChannelState* chann
         } else {
             Tegra::Engines::MaxwellDMA::SyncLegacyOrigins(pusher.dma_registers);
         }
-        if (!cursor.Get(pusher.puller.regs) || !cursor.Get(pusher.puller.bound_engines) ||
-            !cursor.Done()) {
+        if (!cursor.Get(pusher.puller.regs) || !cursor.Get(pusher.puller.bound_engines)) {
             return false;
+        }
+        // A save state's channel that waits at an acquire (CaptureChannel with `waiting`).
+        std::vector<u8> waiting;
+        if (!cursor.Done()) {
+            u64 size{};
+            if (!cursor.Get(size) || size != cursor.Remaining()) {
+                return false;
+            }
+            waiting.resize(static_cast<size_t>(size));
+            for (u8& byte : waiting) {
+                if (!cursor.Get(byte)) {
+                    return false;
+                }
+            }
         }
         pusher.dma_increment_once = increment_once != 0;
         for (u32 i = 0; i < types.size(); ++i) {
@@ -312,7 +340,7 @@ bool StateAccess::Restore(const Record& record, u32 version, ChannelState* chann
                 pusher.BindSubchannel(engine, i, type);
             }
         }
-        return true;
+        return waiting.empty() || pusher.RestoreWaitingState(waiting);
     }
     case StateKind::Maxwell3D: {
         auto& maxwell = channel->payload->maxwell_3d;
@@ -376,8 +404,17 @@ bool StateAccess::Restore(const Record& record, u32 version, ChannelState* chann
         }
         return true;
     }
-    case StateKind::Fermi2D:
-        return GetRegs(cursor, channel->payload->fermi_2d.regs);
+    case StateKind::Fermi2D: {
+        auto& fermi = channel->payload->fermi_2d;
+        if (!GetRegs(cursor, fermi.regs)) {
+            return false;
+        }
+        // The pusher's copy of the destination surface registers (DmaPusher::ShadowEngineMethod).
+        auto& copy = channel->payload->dma_pusher.fermi2d_dst_registers;
+        static_assert(sizeof(fermi.regs.dst) == sizeof(copy));
+        std::memcpy(copy.data(), &fermi.regs.dst, sizeof(copy));
+        return true;
+    }
     case StateKind::MaxwellDMA:
         if (!GetRegs(cursor, channel->payload->maxwell_dma.regs)) {
             return false;
@@ -437,6 +474,20 @@ bool StateAccess::Restore(const Record& record, u32 version, ChannelState* chann
             Tegra::Nx2AddSemaphoreRegion(start);
         }
         return true;
+    case StateKind::NativeOrderPages:
+        return true;
+    case StateKind::DirectReleaseWords: {
+        std::vector<u64> words;
+        while (!cursor.Done()) {
+            u64 word{};
+            if (!cursor.Get(word)) {
+                return false;
+            }
+            words.push_back(word);
+        }
+        Tegra::Nx2DirectReleaseWords::Get().Load(words);
+        return true;
+    }
     }
     LOG_WARNING(HW_GPU, "GPU trace: skipping unknown state kind {}", header.kind);
     return true;
@@ -457,6 +508,10 @@ void StateAccess::Rebind(ChannelState& channel) {
         }
     }
     maxwell.dirty.flags.set();
+    // GPURender's copy of the registers (the render view) takes the restored ones whole.
+    if (maxwell.render_view_writes) {
+        maxwell.render_view_writes->StartOver();
+    }
     VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::TickWork);
 }
 

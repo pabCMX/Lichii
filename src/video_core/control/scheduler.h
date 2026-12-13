@@ -32,6 +32,14 @@ public:
     }
     /// Whether a suspended channel waits for the host GPU's copy of a command list.
     [[nodiscard]] bool WaitsForListCopy() const;
+    /// What each suspended channel waits for, read without changing anything. GPU thread only.
+    [[nodiscard]] std::vector<SuspendedChannelView> DescribeSuspended() const;
+    /// A save state load: forgets the suspended channels (their waits were dropped), then marks
+    /// the channels that the state carries a wait for. GPU thread only.
+    void ForgetSuspended();
+    void MarkSuspended(s32 bind_id);
+    /// The suspended channels' bind ids in the order ResumePending runs them. GPU thread only.
+    [[nodiscard]] std::vector<s32> SuspendedOrder() const;
     /// HasPendingChannels for threads other than the GPU thread.
     [[nodiscard]] bool HasPendingChannelsAnyThread() const {
         return any_pending.load(std::memory_order_acquire);

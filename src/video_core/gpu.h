@@ -7,6 +7,7 @@
 
 #include <functional>
 #include <memory>
+#include <vector>
 
 #include "common/bit_field.h"
 #include "common/common_types.h"
@@ -14,6 +15,7 @@
 #include "video_core/cdma_pusher.h"
 #include "video_core/framebuffer_config.h"
 #include "video_core/rasterizer_download_area.h"
+#include "video_core/suspended_channel.h"
 
 namespace Core {
 class System;
@@ -160,6 +162,10 @@ public:
     /// Every channel allocated so far.
     [[nodiscard]] std::vector<std::shared_ptr<Control::ChannelState>> Channels() const;
 
+    /// MemoryManager::IdsGiven when this GPU was made. The game's address spaces come after it,
+    /// so GetID minus it numbers them the same way in each boot of the game (save states).
+    [[nodiscard]] size_t FirstAddressSpaceId() const;
+
     void InitChannel(Control::ChannelState& to_init, u64 program_id);
 
     void BindChannel(s32 channel_id);
@@ -236,6 +242,22 @@ public:
     /// Whether a channel is suspended on a semaphore acquire (callable from any thread).
     [[nodiscard]] bool HasSuspendedChannels() const;
 
+    /// On the GPU thread only: what each suspended channel waits for, read without changing
+    /// anything (no flush, drain, resume or submit).
+    [[nodiscard]] std::vector<SuspendedChannelView> SuspendedChannelsNow();
+
+    /// On the GPU thread only, for a save state load (VideoCore::SaveState::Load): forgets the
+    /// suspended channels, and marks one whose wait the state carries.
+    void ForgetSuspendedChannels();
+    void MarkSuspendedChannel(s32 bind_id);
+    /// On the GPU thread only: the suspended channels' bind ids in the order it runs them.
+    [[nodiscard]] std::vector<s32> SuspendedChannelOrder() const;
+
+    /// A save state load: drops the presents whose fences were reached and that wait for the
+    /// renderer's owner to composite them (DueComposites). They show the time before the load.
+    /// Their `on_composited` callbacks do not run. Returns how many were dropped.
+    size_t DropDueComposites();
+
     [[nodiscard]] bool UseNvdec() const;
 
     void RendererFrameEndNotify();
@@ -280,6 +302,12 @@ public:
     /// before_later_reads, also before the GPU thread reads the lists submitted later (the GPU
     /// split drains), for a func that changes what they read.
     void RunInOrder(std::function<void()>&& func, bool before_later_reads = false);
+
+    /// Runs func on the GPU thread after the command lists submitted so far, at a command
+    /// boundary. With the GPU split it runs on the front thread with the back drained, so func
+    /// may read and write the channels' state, and reach the rasterizer through GpuSplit::Run.
+    /// A save state stop holds the GPU thread in such a func.
+    void RunAtBoundary(std::function<void()>&& func);
 
     /// RunInOrder for GPU memory maps: also done before the GPU thread reads the command lists
     /// submitted later (with the GPU split, on its front rather than its back).

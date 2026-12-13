@@ -23,6 +23,35 @@ struct RasterizerDownloadArea {
     bool in_flight{};
 };
 
+/// GPU-written list words that guest memory held placeholders of when a save state dropped the
+/// cached buffers (RasterizerInterface::DropGuestBuffers).
+struct ListPlaceholders {
+    u64 owed_words{}; ///< Words of inline uploads that had not landed
+    u64 qmd_grids{};  ///< Inline QMDs whose grid held a slot
+};
+
+/// The host's side of the samples counter (occlusion queries) as a save state finds it
+/// (RasterizerInterface::SamplesCounter). The guest's count between a counter reset and its
+/// report lives here, in host query slots and two host numbers. No state holds it.
+struct SamplesCounterState {
+    bool running{};         ///< A host query is open
+    bool accumulating{};    ///< The sum of earlier slots goes on (multi-slot reports)
+    u64 window_slots{};     ///< Host query slots of the count that runs now
+    u64 slots_in_use{};     ///< Host query slots since the last sync of results
+    u64 amend{};            ///< Added to each result read on the host
+    u64 accumulation{};     ///< The last sum that a sync set
+    u64 reports_waiting{};  ///< Reports that wait for the next sync
+    u64 results_waiting{};  ///< Sets of reports whose host results are yet to be read
+};
+
+/// What RasterizerInterface::FlushGuestImages and ReloadGuestImages did, for a save state.
+struct GuestImageStats {
+    u64 images{};      ///< Images written to guest memory, or set to take its contents again
+    u64 bytes{};       ///< Their guest size
+    u64 kept_images{}; ///< GPU-written images that cannot be downloaded: their contents stay
+    u64 kept_bytes{};
+};
+
 /// Downloads for guest CPU reads that are submitted but not yet written to guest memory
 /// (RasterizerInterface::FlushRegionForRead). While there are any, a write to guest memory from
 /// the GPU's side first finishes those it overlaps (FinishRead), so none lands over it later.

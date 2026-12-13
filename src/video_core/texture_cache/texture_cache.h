@@ -179,6 +179,77 @@ inline constexpr u64 SuperMarioOdysseyNs2ProgramId = 0x0400000000010000ULL;
     return true;
 }
 
+/// Calls `fn(addr, size)` for each guest range that keeps the native GOB order when `image` is
+/// deleted (DeleteImage): its GPU-written native-order bytes, less the layers and byte ranges
+/// that guest CPU writes replaced. A save state records the same ranges for every live image.
+template <typename Fn>
+inline void ForEachNativeOrderMark(const ImageBase& image, u64 program_id, Fn&& fn) {
+    if (!HasNativeGpuWrittenLayout(image) ||
+        True(image.flags & (ImageFlagBits::Sparse | ImageFlagBits::NonContiguous)) ||
+        !UsesHintedMaxwellGob(program_id)) {
+        return;
+    }
+    const auto mark = [&fn](DAddr addr, u64 size) {
+        if (size != 0) {
+            fn(addr, size);
+        }
+    };
+    const bool cpu_modified = True(image.flags & ImageFlagBits::CpuModified);
+    if (!cpu_modified && image.cpu_replaced_layers.empty() && image.cpu_replaced_ranges.empty()) {
+        mark(image.cpu_addr, image.guest_size_bytes);
+        return;
+    }
+    boost::container::small_vector<std::pair<u64, u64>, 16> excluded;
+    const u64 total = image.guest_size_bytes;
+    const auto add_layer_exclusions = [&](const std::vector<u64>& bitmap) {
+        if (bitmap.empty()) {
+            return;
+        }
+        const u32 stride = image.info.layer_stride;
+        const u32 layers = static_cast<u32>(image.info.resources.layers);
+        if (stride == 0 || layers == 0) {
+            excluded.emplace_back(0, total);
+            return;
+        }
+        for (u32 layer = 0; layer < layers; ++layer) {
+            const size_t word = layer / 64;
+            if (word < bitmap.size() && (bitmap[word] & (u64{1} << (layer % 64))) != 0) {
+                const u64 begin = (std::min)(u64{layer} * stride, total);
+                const u64 end = (std::min)(u64{layer + 1} * stride, total);
+                if (end > begin) {
+                    excluded.emplace_back(begin, end);
+                }
+            }
+        }
+    };
+    const auto add_range_exclusions = [&](const std::vector<std::pair<u64, u64>>& ranges) {
+        for (const auto& [off, len] : ranges) {
+            const u64 begin = (std::min)(off, total);
+            const u64 end = begin + (std::min)(len, total - begin);
+            if (end > begin) {
+                excluded.emplace_back(begin, end);
+            }
+        }
+    };
+    add_layer_exclusions(image.cpu_replaced_layers);
+    add_range_exclusions(image.cpu_replaced_ranges);
+    if (cpu_modified) {
+        add_layer_exclusions(image.dirty_layers);
+        add_range_exclusions(image.dirty_ranges);
+    }
+    std::ranges::sort(excluded);
+    u64 cursor = 0;
+    for (const auto& [ex_begin, ex_end] : excluded) {
+        if (ex_begin > cursor) {
+            mark(image.cpu_addr + cursor, ex_begin - cursor);
+        }
+        cursor = (std::max)(cursor, ex_end);
+    }
+    if (cursor < total) {
+        mark(image.cpu_addr + cursor, total - cursor);
+    }
+}
+
 /// The Monolith Switch 2 Editions that hint the Maxwell GOB order on their colour textures: DE,
 /// XC2 and XC3 (the LUT titles) and X.
 [[nodiscard]] inline bool IsXenobladeSwitch2Title(u64 program_id) {
@@ -3828,7 +3899,12 @@ void TextureCache<P>::SyncComputeStorageWrite(BufferType src_buffer, u64 src_off
 
 template <class P>
 bool TextureCache<P>::IsDownloadable(const ImageBase& image) const noexcept {
-    if (!image.IsSafeGpuCopy() || True(image.flags & (ImageFlagBits::Unbacked | ImageFlagBits::TrimmedLevels))) {
+    return image.IsSafeGpuCopy() && HasDownloadPath(image);
+}
+
+template <class P>
+bool TextureCache<P>::HasDownloadPath(const ImageBase& image) const noexcept {
+    if (True(image.flags & (ImageFlagBits::Unbacked | ImageFlagBits::TrimmedLevels))) {
         return false;
     }
     if (image.info.num_samples == 1) {
@@ -3875,6 +3951,145 @@ void TextureCache<P>::DownloadMemory(DAddr cpu_addr, size_t size) {
         images.push_back(image_id);
     });
     DownloadImages(images, landed);
+}
+
+template <class P>
+bool TextureCache<P>::WritesBackToItsMemory(const ImageBase& image) {
+    const std::shared_ptr<Tegra::MemoryManager> memory = WriteBackMemory(image);
+    if (!memory) {
+        return false;
+    }
+    if (True(image.flags &
+             (ImageFlagBits::Sparse | ImageFlagBits::NonContiguous | ImageFlagBits::Remapped))) {
+        return true;
+    }
+    return memory->GpuToCpuAddress(image.gpu_addr) == image.cpu_addr &&
+           memory->IsContinuousRange(image.gpu_addr, image.guest_size_bytes);
+}
+
+template <class P>
+VideoCore::GuestImageStats TextureCache<P>::FlushGuestImages() {
+    VideoCommon::GpuSplit::RenderOwned("TextureCache::FlushGuestImages");
+    VideoCore::GuestImageStats stats;
+    // As in DownloadMemory: the write-backs that wait for the GPU land in guest memory before
+    // the downloads, so the state holds them. One whose address space no longer maps its GPU
+    // range to its device range lands elsewhere: it counts as kept, which refuses the save.
+    using WritebackRanges::TickedRange;
+    boost::container::small_vector<TickedRange, 8> landed;
+    for (const AsyncOverlapDownload& download : async_overlap_downloads) {
+        if (download.cancelled) {
+            continue;
+        }
+        WritebackRanges::AppendLanded(landed, download.cpu_addr, download.size, download.tick,
+                                      download.keep, download.keep_ticks);
+        const auto memory = AddressSpaceMemory(download.address_space);
+        if (!memory || memory->GpuToCpuAddress(download.gpu_addr) != download.cpu_addr ||
+            !memory->IsContinuousRange(download.gpu_addr, download.size)) {
+            ++stats.kept_images;
+            stats.kept_bytes += download.size;
+        }
+    }
+    FinishAsyncOverlapDownloads(true);
+    std::vector<ImageId> images;
+    for (const auto [image_id, image] : slot_images) {
+        if (False(image->flags & ImageFlagBits::GpuModified)) {
+            continue;
+        }
+        if (!HasDownloadPath(*image)) {
+            ++stats.kept_images;
+            stats.kept_bytes += image->guest_size_bytes;
+            continue;
+        }
+        if (!IsDownloadable(*image)) {
+            // Written by the CPU since: guest memory has the newer data, and an upload waits.
+            continue;
+        }
+        if (!WritesBackToItsMemory(*image)) {
+            // No address space writes it to its device memory (WriteBackImage would fail or
+            // write other memory).
+            ++stats.kept_images;
+            stats.kept_bytes += image->guest_size_bytes;
+            continue;
+        }
+        image->flags &= ~ImageFlagBits::GpuModified;
+        if (False(image->flags & ImageFlagBits::Sparse)) {
+            ForgetReadTraps(image->cpu_addr, image->guest_size_bytes);
+        }
+        images.push_back(image_id);
+        ++stats.images;
+        stats.bytes += image->guest_size_bytes;
+    }
+    DownloadImages(images, landed);
+    return stats;
+}
+
+template <class P>
+VideoCore::GuestImageStats TextureCache<P>::ReloadGuestImages() {
+    VideoCommon::GpuSplit::RenderOwned("TextureCache::ReloadGuestImages");
+    VideoCore::GuestImageStats stats;
+    VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Invalidation);
+    // A load keeps no image contents. The save wrote every GPU-modified image to guest memory
+    // (or refused), so the restored memory holds them all: every image goes, with its decodes
+    // and unswizzles (DeleteImage drops them), and the game's next use makes it again from that
+    // memory, through the channel that uses it, as in a later boot. Nothing is refreshed or
+    // queued here.
+    CancelAsyncOverlapDownloads(0, u64{1} << 48);
+    overlap_writeback_ranges.clear();
+    overlap_writeback_ticks.clear();
+    std::vector<ImageId> images;
+    for (const auto [image_id, image] : slot_images) {
+        if (image_id != NULL_IMAGE_ID) {
+            images.push_back(image_id);
+        }
+    }
+    for (const ImageId image_id : images) {
+        Image& image = slot_images[image_id];
+        ++stats.images;
+        stats.bytes += image.guest_size_bytes;
+        if (True(image.flags & ImageFlagBits::Tracked)) {
+            UntrackImage(image, image_id);
+        }
+        if (True(image.flags & ImageFlagBits::Registered)) {
+            UnregisterImage(image_id);
+        }
+        trace_delete_reason = "state_load";
+        DeleteImage(image_id);
+    }
+    // An image made on these pages uploads guest memory again: the load put its data there.
+    ClearStale(0, size_t{1} << 48);
+    return stats;
+}
+
+template <class P>
+std::vector<std::pair<DAddr, u64>> TextureCache<P>::NativeOrderRuns() {
+    VideoCommon::GpuSplit::RenderOwned("TextureCache::NativeOrderRuns");
+    // The marks the machine would have if every image were deleted now, as a load deletes them:
+    // the marks there are, and the mark each image's deletion leaves.
+    std::vector<std::pair<DAddr, u64>> runs = native_order_pages.Runs();
+    const u64 program_id = Settings::GetCurrentProgramID();
+    for (const auto [image_id, image] : slot_images) {
+        if (image_id != NULL_IMAGE_ID) {
+            ForEachNativeOrderMark(*image, program_id,
+                                   [&runs](DAddr addr, u64 size) { runs.emplace_back(addr, size); });
+        }
+    }
+    std::ranges::sort(runs);
+    return runs;
+}
+
+template <class P>
+void TextureCache<P>::RestoreNativeOrderRuns(std::span<const std::pair<DAddr, u64>> runs) {
+    VideoCommon::GpuSplit::RenderOwned("TextureCache::RestoreNativeOrderRuns");
+    native_order_pages.Clear(0, u64{1} << 48, [this](DAddr addr, u64 size) {
+        device_memory.UpdatePagesCachedCount(addr, size, -1);
+    });
+    // As MarkNativeOrderAt: a CPU write over them reaches the cache and ends them.
+    for (const auto& [addr, size] : runs) {
+        native_order_pages.Mark(addr, size, [this](DAddr run_addr, u64 run_size) {
+            page_filter.Mark(run_addr, run_size);
+            device_memory.UpdatePagesCachedCount(run_addr, run_size, 1);
+        });
+    }
 }
 
 template <class P>
@@ -8175,76 +8390,17 @@ void TextureCache<P>::DeleteImage(ImageId image_id, bool immediate_delete) {
         trace_delete_downloaded = false;
     }
     VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Invalidation);
-    if (const u64 current_program_id = Settings::GetCurrentProgramID();
-        HasNativeGpuWrittenLayout(image) &&
-        False(image.flags & (ImageFlagBits::Sparse | ImageFlagBits::NonContiguous)) &&
-        UsesHintedMaxwellGob(current_program_id)) {
+    {
+        const u64 current_program_id = Settings::GetCurrentProgramID();
         boost::container::small_vector<std::pair<DAddr, size_t>, 8> marked_spans;
-        const auto mark_native = [this, &marked_spans](DAddr addr, u64 size) {
-            if (size == 0) {
-                return;
-            }
+        ForEachNativeOrderMark(image, current_program_id, [this, &marked_spans](DAddr addr,
+                                                                                u64 size) {
             marked_spans.emplace_back(addr, size);
             native_order_pages.Mark(addr, size, [this](DAddr run_addr, u64 run_size) {
                 page_filter.Mark(run_addr, run_size);
                 device_memory.UpdatePagesCachedCount(run_addr, run_size, 1);
             });
-        };
-        const bool cpu_modified = True(image.flags & ImageFlagBits::CpuModified);
-        if (!cpu_modified && image.cpu_replaced_layers.empty() &&
-            image.cpu_replaced_ranges.empty()) {
-            mark_native(image.cpu_addr, image.guest_size_bytes);
-        } else {
-            boost::container::small_vector<std::pair<u64, u64>, 16> excluded;
-            const u64 total = image.guest_size_bytes;
-            const auto add_layer_exclusions = [&](const std::vector<u64>& bitmap) {
-                if (bitmap.empty()) {
-                    return;
-                }
-                const u32 stride = image.info.layer_stride;
-                const u32 layers = static_cast<u32>(image.info.resources.layers);
-                if (stride == 0 || layers == 0) {
-                    excluded.emplace_back(0, total);
-                    return;
-                }
-                for (u32 layer = 0; layer < layers; ++layer) {
-                    const size_t word = layer / 64;
-                    if (word < bitmap.size() && (bitmap[word] & (u64{1} << (layer % 64))) != 0) {
-                        const u64 begin = (std::min)(u64{layer} * stride, total);
-                        const u64 end = (std::min)(u64{layer + 1} * stride, total);
-                        if (end > begin) {
-                            excluded.emplace_back(begin, end);
-                        }
-                    }
-                }
-            };
-            const auto add_range_exclusions = [&](const std::vector<std::pair<u64, u64>>& ranges) {
-                for (const auto& [off, len] : ranges) {
-                    const u64 begin = (std::min)(off, total);
-                    const u64 end = begin + (std::min)(len, total - begin);
-                    if (end > begin) {
-                        excluded.emplace_back(begin, end);
-                    }
-                }
-            };
-            add_layer_exclusions(image.cpu_replaced_layers);
-            add_range_exclusions(image.cpu_replaced_ranges);
-            if (cpu_modified) {
-                add_layer_exclusions(image.dirty_layers);
-                add_range_exclusions(image.dirty_ranges);
-            }
-            std::ranges::sort(excluded);
-            u64 cursor = 0;
-            for (const auto& [ex_begin, ex_end] : excluded) {
-                if (ex_begin > cursor) {
-                    mark_native(image.cpu_addr + cursor, ex_begin - cursor);
-                }
-                cursor = (std::max)(cursor, ex_end);
-            }
-            if (cursor < total) {
-                mark_native(image.cpu_addr + cursor, total - cursor);
-            }
-        }
+        });
         // For non-all-format hinted titles (Xenoblade), MarkModification preserves partial-overlap
         // Maxwell atlases; if evicting this target completes full native-order coverage over a
         // surviving Maxwell view, retire its cached descriptor so cached and fresh lookups agree.

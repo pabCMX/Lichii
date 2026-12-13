@@ -75,6 +75,20 @@ class KeplerCompute final : public EngineInterface {
 
 public:
     explicit KeplerCompute(MemoryManager& memory_manager);
+
+    /// An inline upload started and has not received all its data (Upload::State::InFlight).
+    [[nodiscard]] bool UploadInFlight() const {
+        return upload_state.InFlight();
+    }
+
+    /// A save state load: forgets what was read from the native programs' code (sRGB decode,
+    /// image handles), which the load can change at the same GPU address.
+    void DropProgramCaches() {
+        native_srgb_cache.clear();
+        native_image_handles_cache.clear();
+        last_native_handles_program = 0;
+        last_native_handles = nullptr;
+    }
     ~KeplerCompute();
 
     /// Binds a rasterizer to this engine.

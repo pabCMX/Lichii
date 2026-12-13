@@ -224,6 +224,22 @@ public:
         any.store(false, std::memory_order_release);
     }
 
+    /// The words as a GPU state keeps them (GpuTrace::StateAccess), sorted: they are not in guest
+    /// memory.
+    [[nodiscard]] std::vector<u64> Save() const {
+        std::scoped_lock lock{mutex};
+        std::vector<u64> saved(words.begin(), words.end());
+        std::ranges::sort(saved);
+        return saved;
+    }
+    /// Replaces the words by saved ones.
+    void Load(const std::vector<u64>& saved) {
+        std::scoped_lock lock{mutex};
+        words.clear();
+        words.insert(saved.begin(), saved.end());
+        any.store(!words.empty(), std::memory_order_release);
+    }
+
 private:
     static constexpr size_t MaxWords = 1024;
 

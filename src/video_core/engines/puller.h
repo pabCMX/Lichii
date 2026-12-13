@@ -14,6 +14,7 @@
 #include "common/common_funcs.h"
 #include "common/common_types.h"
 #include "video_core/engines/engine_interface.h"
+#include "video_core/suspended_channel.h"
 
 namespace Core {
 class System;
@@ -101,7 +102,22 @@ public:
     [[nodiscard]] bool HasPendingAcquire() const {
         return pending_acquire.has_value();
     }
+    /// The acquire a suspended channel waits at, for a save state.
+    struct AcquireWait {
+        GPUVAddr address;
+        u32 value;
+        u32 operation;
+    };
+    [[nodiscard]] std::optional<AcquireWait> PendingAcquireWait() const;
+    /// Suspends the channel at `wait` again, as ProcessSemaphoreTriggerMethod does when an
+    /// acquire is not met: registered as a waiter on the word (a save state load).
+    void RestoreAcquire(DmaPusher& dma_pusher, const AcquireWait& wait);
+    /// Forgets the pending acquire and its waiter slot (a save state load replaces it).
+    void DropAcquire();
     [[nodiscard]] bool CanResumeAcquire(DmaPusher& dma_pusher);
+    /// Fills the acquire part of `view` for the pending acquire, on the GPU thread. Reads only:
+    /// no flush, no drain, no latch taken.
+    void DescribeAcquire(DmaPusher& dma_pusher, SuspendedChannelView& view) const;
     /// Clears the pending acquire once it is met; false while the channel has to keep waiting.
     bool ResumeAcquire(DmaPusher& dma_pusher);
 

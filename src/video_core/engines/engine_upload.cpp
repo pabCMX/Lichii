@@ -53,6 +53,7 @@ void State::BindRasterizer(VideoCore::RasterizerInterface* rasterizer_) {
 
 void State::ProcessExec(const bool is_linear_) {
     write_offset = 0;
+    received = 0;
     flushed_offset = 0;
     // The product of two u32 registers can wrap; an upload that large cannot be buffered.
     const u64 size = u64{regs.line_length_in} * regs.line_count;
@@ -62,6 +63,7 @@ void State::ProcessExec(const bool is_linear_) {
 }
 
 void State::ProcessData(const u32 data, const bool is_last_call) {
+    received += sizeof(u32);
     const u32 sub_copy_size = (std::min)(4U, copy_size - write_offset);
     if (sub_copy_size != 0) {
         std::memcpy(inner_buffer.data() + write_offset, &data, sub_copy_size);
@@ -93,6 +95,7 @@ void State::ProcessData(const u32 data, const bool is_last_call) {
 // writes from it cover only [0, write_offset): a later call that writes from it (a switch of mode
 // between calls, or a final single word) never writes bytes that were not received.
 void State::ProcessData(const u32* data, size_t num_data) {
+    received += static_cast<u32>(num_data * sizeof(u32));
     if (native_partial && is_linear && regs.line_count == 1) {
         // Words that earlier single-word calls left in inner_buffer go first, so a bulk call never
         // moves flushed_offset past bytes that were not written.

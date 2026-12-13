@@ -96,6 +96,46 @@ class Nx2ListSlots {
         return !owed.Empty();
     }
 
+    [[nodiscard]] size_t OwedCount() const {
+        return owed.Count();
+    }
+
+    /// The back, a save state's save: guest memory gets the words of every inline QMD grid that
+    /// it holds as placeholders (NoteInlineQmdGrid), and the holds of those QMDs end. A QMD
+    /// that waits for its dependencies is read from guest memory again when it runs, and its
+    /// placeholders name slots that only this boot has. `read(device_addr)` is the guest word
+    /// there, `land` is LandRange's. Waits for the host GPU. Returns how many QMDs held a slot.
+    template <typename ReadWord, typename Land>
+    size_t LandQmdGrids(ReadWord&& read, Land&& land) {
+        const size_t count = qmd_slots.size();
+        for (const auto& [device_addr, slots] : std::exchange(qmd_slots, {})) {
+            for (const u32 index : {12U, 13U, 14U}) {
+                const DAddr address = device_addr + index * sizeof(u32);
+                const u32 value = read(address);
+                if (!Tegra::Nx2ListIndirect::IsPlaceholder(value)) {
+                    continue;
+                }
+                const u32 slot = Tegra::Nx2ListIndirect::PlaceholderSlot(value);
+                if (std::ranges::find(slots, slot) == slots.end()) {
+                    continue; // Not a slot that this QMD holds
+                }
+                std::array<u32, Tegra::Nx2ListIndirect::SlotWords> words{};
+                Read(std::span<const u32>{&slot, 1}, words);
+                land(address, value, words[Tegra::Nx2ListIndirect::PlaceholderWord(value)]);
+            }
+            for (const u32 slot : slots) {
+                if (slot != NoEntry) {
+                    Release(slot);
+                }
+            }
+        }
+        return count;
+    }
+
+    /// The back, a save state's load: the holds of the inline QMD grids end. They belong to the
+    /// time that the load throws away. Returns how many QMDs held a slot.
+    size_t ForgetQmdGrids();
+
     /// Any thread: whether [device_addr, +size) holds an owed word. The back, about once per
     /// uniform bind, asks without the lock.
     [[nodiscard]] bool Owes(DAddr device_addr, u64 size) const {

@@ -7,6 +7,7 @@
 #include <limits>
 #include <map>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "common/common_types.h"
@@ -121,6 +122,31 @@ public:
 
     [[nodiscard]] u64 Count() const {
         return count;
+    }
+
+    /// Calls func(addr, size) for each run of marked pages, in address order.
+    template <typename Func>
+    void ForEachRun(Func&& func) const {
+        u64 begin = 0;
+        u64 pages = 0;
+        for (u64 word_index = 0; word_index < bits.size(); ++word_index) {
+            const u64 word = bits[word_index];
+            for (u64 bit = 0; bit < 64; ++bit) {
+                const u64 page = word_index * 64 + bit;
+                if (((word >> bit) & 1) != 0) {
+                    if (pages == 0) {
+                        begin = page;
+                    }
+                    ++pages;
+                } else if (pages != 0) {
+                    func(begin << PAGE_BITS, pages << PAGE_BITS);
+                    pages = 0;
+                }
+            }
+        }
+        if (pages != 0) {
+            func(begin << PAGE_BITS, pages << PAGE_BITS);
+        }
     }
 
     /// Bounds the bitmap (1 TiB of device memory); the stand-in addresses of images without CPU
@@ -261,6 +287,18 @@ public:
 
     [[nodiscard]] bool Empty() const {
         return full_pages.Count() == 0 && subpage_ranges.empty();
+    }
+
+    /// The marked ranges, (address, size), in address order. Marking them again in an empty
+    /// set gives the same set (a save state keeps them).
+    [[nodiscard]] std::vector<std::pair<DAddr, u64>> Runs() const {
+        std::vector<std::pair<DAddr, u64>> runs;
+        full_pages.ForEachRun([&runs](DAddr addr, u64 size) { runs.emplace_back(addr, size); });
+        for (const auto& [begin, end] : subpage_ranges) {
+            runs.emplace_back(begin, end - begin);
+        }
+        std::ranges::sort(runs);
+        return runs;
     }
 
 private:

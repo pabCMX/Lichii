@@ -96,6 +96,11 @@ public:
         return unique_identifier;
     }
 
+    /// The ids given so far, in the whole process: the next GetID.
+    [[nodiscard]] static size_t IdsGiven() noexcept {
+        return unique_identifier_generator.load(std::memory_order_acquire);
+    }
+
     /// Binds a renderer to the memory manager.
     void BindRasterizer(VideoCore::RasterizerInterface* rasterizer);
 

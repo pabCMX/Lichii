@@ -39,6 +39,11 @@ namespace Tegra::Engines {
 class KeplerMemory final : public EngineInterface {
 public:
     explicit KeplerMemory(MemoryManager& memory_manager);
+
+    /// An inline upload started and has not received all its data (Upload::State::InFlight).
+    [[nodiscard]] bool UploadInFlight() const {
+        return upload_state.InFlight();
+    }
     ~KeplerMemory() override;
 
     /// Binds a rasterizer to this engine.
