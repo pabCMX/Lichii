@@ -1237,6 +1237,34 @@ add_library(core STATIC
     perf_stats.h
     reporter.cpp
     reporter.h
+    savestate/domain_rebuild.h
+    savestate/file_state.cpp
+    savestate/file_state.h
+    savestate/guest_memory.cpp
+    savestate/guest_memory.h
+    savestate/host_capture.h
+    savestate/host_only.h
+    savestate/kernel_capture.cpp
+    savestate/kernel_core_capture.inc
+    savestate/kernel_image.cpp
+    savestate/kernel_image.h
+    savestate/manager.cpp
+    savestate/manager.h
+    savestate/pointer_table.cpp
+    savestate/pointer_table.h
+    savestate/saved_heaps.h
+    savestate/service_capture.cpp
+    savestate/service_capture.h
+    savestate/service_gate.cpp
+    savestate/service_gate.h
+    savestate/stop_point.cpp
+    savestate/stop_point.h
+    savestate/store_prefill.cpp
+    savestate/store_prefill.h
+    savestate/thread_rebuild.cpp
+    savestate/thread_rebuild.h
+    savestate/timers.cpp
+    savestate/timers.h
     tools/freezer.cpp
     tools/freezer.h
     tools/renderdoc.cpp

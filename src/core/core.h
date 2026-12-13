@@ -131,6 +131,10 @@ void RecordGuestPresent();
 
 class CpuManager;
 class Debugger;
+
+namespace SaveState {
+class Manager;
+}
 class DeviceMemory;
 class ExclusiveMonitor;
 class GPUDirtyMemoryManager;
@@ -215,6 +219,10 @@ public:
 
     /// Forcibly detach the debugger if it is running.
     void DetachDebugger();
+
+    /// Holds the lock of Run and Pause, so the run state cannot change. For a save state
+    /// operation, which suspends and resumes threads itself (core/savestate/stop_point.h).
+    [[nodiscard]] std::unique_lock<std::mutex> LockRunState();
 
     std::unique_lock<std::mutex> StallApplication();
     void UnstallApplication();
@@ -412,6 +420,9 @@ public:
     [[nodiscard]] Service::Account::ProfileManager& GetProfileManager();
     [[nodiscard]] const Service::Account::ProfileManager& GetProfileManager() const;
     [[nodiscard]] std::shared_ptr<Service::Account::ProfileManager> GetScratchProfileManager() const;
+
+    /// The save state module of this system (core/savestate/manager.h).
+    [[nodiscard]] SaveState::Manager& SaveStates();
 
     [[nodiscard]] Core::Debugger& GetDebugger();
     [[nodiscard]] const Core::Debugger& GetDebugger() const;
