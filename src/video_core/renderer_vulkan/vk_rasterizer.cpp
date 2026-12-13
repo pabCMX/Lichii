@@ -4677,6 +4677,8 @@ void RasterizerVulkan::Nx2NoteInlineQmdGrid(DAddr device_addr, u32 x, u32 y, u32
 }
 
 void RasterizerVulkan::Nx2ReadListSlots(std::span<const u32> slots, std::span<u32> words) {
+    // The readback records copies and waits for them (Scheduler::Finish): GPURender's scheduler.
+    RENDER_LEND(Nx2ReadListSlots(slots, words))
     buffer_cache_runtime.Nx2Slots().Read(slots, words);
 }
 
