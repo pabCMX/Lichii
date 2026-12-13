@@ -6,6 +6,7 @@
 #include <algorithm>
 
 #include "common/logging.h"
+#include "hotkey_migration.h"
 #include "input_common/main.h"
 #include "qt_config.h"
 #include "uisettings.h"
@@ -313,6 +314,21 @@ void QtConfig::ReadPathValues() {
 void QtConfig::ReadShortcutValues() {
     BeginGroup(Settings::TranslateCategory(Settings::Category::Shortcuts));
 
+    // Whether the profile has a key for the row of the open group. Each save writes
+    // KeySeq\default for every row.
+    const auto has_stored_key = [this] {
+        const std::string key = GetFullKey(std::string("KeySeq"), false).append("\\default");
+        return config->GetValue(GetSection().c_str(), key.c_str(), nullptr) != nullptr;
+    };
+    // A profile that a build before the save state slots wrote has no row for them.
+    BeginGroup(UISettings::default_hotkeys[0].group);
+    BeginGroup(std::string("Load State Slot 1"));
+    const bool before_slots = !has_stored_key();
+    EndGroup();
+    EndGroup();
+
+    std::vector<UISettings::HotkeyRow> rows;
+    const std::size_t first_row = UISettings::values.shortcuts.size();
     for (const auto& [name, group, shortcut] : UISettings::default_hotkeys) {
         BeginGroup(group);
         BeginGroup(name);
@@ -320,16 +336,28 @@ void QtConfig::ReadShortcutValues() {
         // No longer using ReadSetting for shortcut.second as it inaccurately returns a value of 1
         // for WidgetWithChildrenShortcut which is a value of 3. Needed to fix shortcuts the open
         // a file dialog in windowed mode
+        const std::string keyseq = ReadStringSetting(std::string("KeySeq"), shortcut.keyseq);
+        rows.push_back({name, keyseq, shortcut.keyseq, has_stored_key()});
         UISettings::values.shortcuts.push_back(
             {name,
              group,
-             {ReadStringSetting(std::string("KeySeq"), shortcut.keyseq),
+             {keyseq,
               ReadStringSetting(std::string("Controller_KeySeq"), shortcut.controller_keyseq),
               shortcut.context,
               ReadBooleanSetting(std::string("Repeat"), std::optional(shortcut.repeat))}});
 
         EndGroup(); // name
         EndGroup(); // group
+    }
+
+    // The next save writes the new keys and the slot rows, so this runs once for a profile.
+    for (const auto& change : UISettings::MoveKeysForStateSlots(rows, before_slots)) {
+        LOG_INFO(Config, "Hotkey \"{}\": {} becomes {}", change.action,
+                 change.from.empty() ? "no key" : change.from,
+                 change.to.empty() ? "no key, because another action has the key" : change.to);
+    }
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        UISettings::values.shortcuts[first_row + i].shortcut.keyseq = rows[i].keyseq;
     }
 
     EndGroup();
