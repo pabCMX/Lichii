@@ -94,6 +94,10 @@ public:
     /// Waits for the present thread to finish presenting all queued frames.
     void WaitPresent();
 
+    /// WaitPresent for at most `limit`: false when a frame is still queued or being presented
+    /// then (a hidden window can hold the swapchain back).
+    [[nodiscard]] bool WaitPresentFor(std::chrono::milliseconds limit);
+
     /// How many additional frames can be queued without stalling the render thread
     [[nodiscard]] size_t MaxExtraFrames() const;
 

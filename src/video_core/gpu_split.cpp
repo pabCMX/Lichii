@@ -1801,6 +1801,19 @@ void GpuSplit::WaitRender(std::source_location site) {
     }
 }
 
+void GpuSplit::WaitRenderIdle() {
+    if (!render_follower) {
+        return;
+    }
+    for (u32 spins = 0; render_follower->Floor() != ~u64{0}; ++spins) {
+        if (spins < 4096) {
+            Pause();
+        } else {
+            std::this_thread::yield();
+        }
+    }
+}
+
 void GpuSplit::SiteCounts::Note(const std::source_location& site, bool parked) {
     Site* slot = nullptr;
     for (size_t i = 0; i < used; ++i) {

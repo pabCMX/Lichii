@@ -54,6 +54,13 @@ public:
         }
     }
 
+    /// Drops every present that is due, without compositing it or running its `done`. Returns
+    /// how many were dropped.
+    size_t Drop() {
+        std::scoped_lock lk{mutex};
+        return std::exchange(due, {}).size();
+    }
+
 private:
     struct Present {
         Layers layers;

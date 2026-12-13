@@ -344,6 +344,30 @@ bool Puller::PendingAcquire::WaitsToReach() const {
     return static_cast<GpuSemaphoreOperation>(operation) == GpuSemaphoreOperation::AcquireGequal;
 }
 
+void Puller::DescribeAcquire(DmaPusher& dma_pusher, SuspendedChannelView& view) const {
+    view.delayed_fences = !ReleasesLandAtOnce();
+    if (!pending_acquire) {
+        return;
+    }
+    const PendingAcquire& acquire = *pending_acquire;
+    view.latched = Nx2SemaphoreWaiters::Get().Latched(this);
+    const auto device = dma_pusher.memory_manager.GpuToCpuAddress(acquire.address);
+    view.mapped = device.has_value();
+    if (!device) {
+        return;
+    }
+    const u32 guest = dma_pusher.memory_manager.Read<u32>(acquire.address);
+    view.met = acquire.Matches(Nx2MirrorShadow::Get().Peek(*device, guest).value_or(guest));
+    // No buffer cache lookup: it takes the cache's lock, which the fence thread can hold.
+    view.gpu_written_page = Nx2MayBeGpuWritten(*device, sizeof(u32));
+    auto& split = VideoCommon::GpuSplit::Get();
+    if (!split.Active()) {
+        return;
+    }
+    view.unnoted_releases = !split.UnnotedReleasesLanded();
+    view.queued = split.QueuedSemaphoreWriteAt(*device).has_value();
+}
+
 bool Puller::CanResumeAcquire(DmaPusher& dma_pusher) {
     if (!pending_acquire) {
         return true;
@@ -460,6 +484,42 @@ bool Puller::ResumeAcquire(DmaPusher& dma_pusher) {
         Nx2SemaphoreWaiters::Get().Remove(this);
     }
     return true;
+}
+
+std::optional<Puller::AcquireWait> Puller::PendingAcquireWait() const {
+    if (!pending_acquire) {
+        return std::nullopt;
+    }
+    return AcquireWait{pending_acquire->address, pending_acquire->value,
+                       pending_acquire->operation};
+}
+
+void Puller::RestoreAcquire(DmaPusher& dma_pusher, const AcquireWait& wait) {
+    const auto now = std::chrono::steady_clock::now();
+    pending_acquire = PendingAcquire{
+        .address = wait.address,
+        .value = wait.value,
+        .operation = wait.operation,
+        .since = now,
+        .last_fences = now,
+        .last_drain = now,
+        .reported = false,
+    };
+    // As at a suspension: the word in memory is watched for the guest CPU's stores.
+    u32* word = reinterpret_cast<u32*>(dma_pusher.memory_manager.GetPointer(wait.address));
+    if (reinterpret_cast<uintptr_t>(word) % alignof(u32) != 0) {
+        word = nullptr;
+    }
+    if (const auto device = dma_pusher.memory_manager.GpuToCpuAddress(wait.address)) {
+        Nx2SemaphoreWaiters::Get().Add(this, *device, wait.value, wait.operation, word);
+    }
+}
+
+void Puller::DropAcquire() {
+    if (pending_acquire) {
+        pending_acquire.reset();
+        Nx2SemaphoreWaiters::Get().Remove(this);
+    }
 }
 
 void Puller::ProcessBindMethod(DmaPusher& dma_pusher, const MethodCall& method_call) {

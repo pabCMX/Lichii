@@ -281,6 +281,21 @@ public:
         return !pending_sync.empty();
     }
 
+    /// For a save state's report. On the thread that owns the rasterizer.
+    VideoCore::SamplesCounterState CounterState() {
+        std::scoped_lock lk(flush_guard);
+        return VideoCore::SamplesCounterState{
+            .running = has_started,
+            .accumulating = has_gpu_carry,
+            .window_slots = current_query != nullptr ? current_query->size_slots : 0,
+            .slots_in_use = num_slots_used,
+            .amend = amend_value,
+            .accumulation = accumulation_value,
+            .reports_waiting = pending_sync.size(),
+            .results_waiting = pending_flush_sets.size() + (pending_flush_queries.empty() ? 0 : 1),
+        };
+    }
+
     void SyncWrites() override {
         if (sync_values_stash_count == 0) {
             return;
@@ -1733,6 +1748,10 @@ bool QueryCacheRuntime::HostConditionalRenderingCompareValues(VideoCommon::Looku
 }
 
 QueryCacheRuntime::~QueryCacheRuntime() = default;
+
+VideoCore::SamplesCounterState QueryCacheRuntime::SamplesCounter() {
+    return impl->sample_streamer.CounterState();
+}
 
 VideoCommon::StreamerInterface* QueryCacheRuntime::GetStreamerInterface(QueryType query_type) {
     switch (query_type) {

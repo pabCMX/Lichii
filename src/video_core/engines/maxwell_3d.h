@@ -75,6 +75,11 @@ class Maxwell3D final : public EngineInterface {
 
 public:
     explicit Maxwell3D(MemoryManager& memory_manager);
+
+    /// An inline upload started and has not received all its data (Upload::State::InFlight).
+    [[nodiscard]] bool UploadInFlight() const {
+        return upload_state.InFlight();
+    }
     ~Maxwell3D();
 
     /// Binds a rasterizer to this engine.

@@ -5635,6 +5635,63 @@ void RasterizerVulkan::FlushAndInvalidateRegion(DAddr addr, u64 size,
     InvalidateRegion(addr, size, which);
 }
 
+bool RasterizerVulkan::WaitFenceWork(std::chrono::milliseconds limit) {
+    RENDER_LEND_RESULT(WaitFenceWork(limit))
+    if (!fence_manager.WaitFenceWork(limit)) {
+        return false;
+    }
+    // A read download is no fence work: it waits for the host GPU and lands at a later frame.
+    scheduler.Finish();
+    std::scoped_lock lock{buffer_cache.mutex};
+    return buffer_cache.LandReadDownloads();
+}
+
+VideoCore::ListPlaceholders RasterizerVulkan::DropGuestBuffers(bool write_back) {
+    RENDER_LEND_RESULT(DropGuestBuffers(write_back))
+    // The work that fences still hold runs first: downloads and syncpoint signals.
+    fence_manager.WaitPendingFences(true);
+    VideoCore::ListPlaceholders placeholders;
+    {
+        std::scoped_lock lock{buffer_cache.mutex};
+        const auto [owed_words, qmd_grids] = buffer_cache.DropAllBuffers(write_back);
+        placeholders = {owed_words, qmd_grids};
+    }
+    scheduler.Finish();
+    return placeholders;
+}
+
+VideoCore::SamplesCounterState RasterizerVulkan::SamplesCounter() {
+    RENDER_LEND_RESULT(SamplesCounter())
+    return query_cache_runtime.SamplesCounter();
+}
+
+VideoCore::GuestImageStats RasterizerVulkan::FlushGuestImages() {
+    RENDER_LEND_RESULT(FlushGuestImages())
+    // CPU writes into GPU-written memory are applied first, as in FlushRegion: a download must
+    // not write the GPU's older copy over them.
+    gpu.InvalidateGPUCache();
+    std::scoped_lock lock{texture_cache.mutex};
+    return texture_cache.FlushGuestImages();
+}
+
+VideoCore::GuestImageStats RasterizerVulkan::ReloadGuestImages() {
+    RENDER_LEND_RESULT(ReloadGuestImages())
+    std::scoped_lock lock{texture_cache.mutex};
+    return texture_cache.ReloadGuestImages();
+}
+
+std::vector<std::pair<DAddr, u64>> RasterizerVulkan::NativeOrderRuns() {
+    RENDER_LEND_RESULT(NativeOrderRuns())
+    std::scoped_lock lock{texture_cache.mutex};
+    return texture_cache.NativeOrderRuns();
+}
+
+void RasterizerVulkan::RestoreNativeOrderRuns(std::span<const std::pair<DAddr, u64>> runs) {
+    RENDER_LEND(RestoreNativeOrderRuns(runs))
+    std::scoped_lock lock{texture_cache.mutex};
+    texture_cache.RestoreNativeOrderRuns(runs);
+}
+
 void RasterizerVulkan::WaitForIdle() {
     // EDEN_NX2_RENDER_POST_WFI: with no report since the last lent fence (whose commit synced
     // the queries), no streamer has a sync pending and NotifyWFI leaves the back's buffer cache

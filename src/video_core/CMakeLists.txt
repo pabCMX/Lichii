@@ -353,6 +353,9 @@ add_library(video_core STATIC
     vulkan_common/vma.h
     vulkan_common/vulkan.h
 
+    savestate/gpu_memory.cpp
+    savestate/gpu_state.cpp
+    savestate/gpu_state.h
     shader_cache.cpp
     shader_cache.h
     shader_cache_v2/cache.cpp
@@ -389,6 +392,7 @@ add_library(video_core STATIC
     smaa_search_tex.h
     surface.cpp
     surface.h
+    suspended_channel.h
     texture_cache/accelerated_swizzle.cpp
     texture_cache/accelerated_swizzle.h
     texture_cache/attachmentless_render_area.h

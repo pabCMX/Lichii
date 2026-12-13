@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <condition_variable>
@@ -101,6 +102,18 @@ private:
                    std::list<RegisteredAction>& action_storage,
                    std::optional<u32> mirrored_id = std::nullopt);
 
+public:
+    /// True when an action waits for a syncpoint value, or runs now. A save state is taken and
+    /// loaded only when none does: the actions are host functions and are not part of a state.
+    [[nodiscard]] bool HasPendingActions() {
+        std::scoped_lock lock{guard};
+        const auto any = [](const auto& storage) {
+            return std::ranges::any_of(storage, [](const auto& list) { return !list.empty(); });
+        };
+        return any(guest_action_storage) || any(host_action_storage) || !due_actions.empty();
+    }
+
+private:
     ActionHandle RegisterAction(std::atomic<u32>& syncpoint,
                                 std::list<RegisteredAction>& action_storage, u32 expected_value,
                                 std::function<void()>&& action);

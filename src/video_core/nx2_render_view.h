@@ -229,6 +229,13 @@ public:
     /// After the draw: the forwarded flags it cleared go in the next packet.
     void DrawDone(const Maxwell3D& engine);
 
+    /// The engine's registers changed without the notes (a save state load): the next Pack sends
+    /// the whole register file and every constant buffer binding again, as the first one does.
+    /// On the back, with GPURender done with every packet before it.
+    void StartOver() noexcept {
+        seeded = false;
+    }
+
     /// EDEN_NX2_RENDER_UNLEND_FAST_DELTA: whether a register other than the draw parameters, or
     /// the engine hint or macro mode, changed since KeyWordsSeen.
     [[nodiscard]] bool KeyWordsWritten(Maxwell3D& engine) const;

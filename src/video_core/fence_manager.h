@@ -14,6 +14,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -402,6 +403,36 @@ public:
             std::unique_lock lk(wait_mutex);
             wait_cv.wait(
                 lk, [&wait_finished] { return wait_finished.load(std::memory_order_relaxed); });
+        }
+    }
+
+    /// A save state: waits until the fencing thread ran the work of every fence queued so far,
+    /// the flushes and the operations, and the query reports that wait for their sync. A forced
+    /// fence (SignalFenceImpl) is delayed at every GPU accuracy, and its operation runs after
+    /// those that the query cache's commit queued. False after the limit, with the work still
+    /// pending.
+    bool WaitFenceWork(std::chrono::milliseconds limit) {
+        if constexpr (!can_async_check) {
+            TryReleasePendingFences<true>();
+            return true;
+        } else {
+            struct Wait {
+                std::mutex mutex;
+                std::condition_variable cv;
+                bool done{};
+            };
+            // Shared: after the limit the operation still runs, later.
+            const auto wait = std::make_shared<Wait>();
+            SignalFenceImpl(
+                [wait] {
+                    std::scoped_lock lock{wait->mutex};
+                    wait->done = true;
+                    wait->cv.notify_all();
+                },
+                true);
+            SubmitDeferredWork();
+            std::unique_lock lock{wait->mutex};
+            return wait->cv.wait_for(lock, limit, [&wait] { return wait->done; });
         }
     }
 

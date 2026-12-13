@@ -53,6 +53,10 @@ class OwedWords {
         return count.load(std::memory_order_relaxed) == 0;
     }
 
+    [[nodiscard]] size_t Count() const {
+        return count.load(std::memory_order_relaxed);
+    }
+
     /// Any thread.
     [[nodiscard]] bool Overlaps(DAddr address, u64 size) const {
         if (Empty()) {

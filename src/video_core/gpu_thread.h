@@ -82,6 +82,9 @@ struct RunCommand final {
     /// With the GPU split, run on its front (after draining the back) instead of deferring to the
     /// back, so command lists read after this one see what func did (GMMU maps).
     bool before_later_reads{};
+    /// With the GPU split, run on its front, with the back drained: for a func that reads or
+    /// writes the state the front keeps of the channels (a save state stop).
+    bool on_front{};
 };
 
 using CommandData =
@@ -134,7 +137,8 @@ public:
     void TickGPU(bool is_async);
 
     /// Runs func on the GPU thread once the commands queued before it have been processed.
-    void Run(std::function<void()>&& func, bool is_async, bool before_later_reads = false);
+    void Run(std::function<void()>&& func, bool is_async, bool before_later_reads = false,
+             bool on_front = false);
 
     void NotifyShutdown();
 

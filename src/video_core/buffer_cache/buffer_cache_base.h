@@ -468,6 +468,23 @@ public:
 
     std::optional<VideoCore::RasterizerDownloadArea> GetFlushArea(DAddr device_addr, u64 size);
 
+    /// A save state: deletes every buffer. With write_back, data that only the host GPU has goes
+    /// to guest memory first, the GPU-written list words that guest memory still holds
+    /// placeholders of included (Nx2ListIndirect), and so do the words of the inline QMD grids
+    /// that guest memory holds as placeholders. Without it, that data and those words are
+    /// dropped, and command lists are read from guest memory until the GPU writes their page
+    /// again. The uniform stream reuse, the native bank hashes and the clean upload memos are
+    /// forgotten too: they describe guest memory before the call. Call it after the fence work
+    /// (FenceManager::WaitFenceWork). Returns how many list words were owed and how many QMDs
+    /// held a slot.
+    std::pair<size_t, size_t> DropAllBuffers(bool write_back);
+
+    /// A save state: the read downloads that the host GPU has completed go to guest memory now
+    /// (`mutex` held, call it after a Scheduler::Finish). Left alone, one lands at a later frame,
+    /// which after a load is after guest memory was written. DropAllBuffers does not touch them.
+    /// False when one is left.
+    bool LandReadDownloads();
+
     /// The core consumed the read traps of these pages for a read the texture cache answered:
     /// the next GPU write here must arm them again (GetFlushArea forgets them otherwise).
     void ForgetReadTraps(DAddr device_addr, u64 size) {
@@ -1143,6 +1160,44 @@ private:
                 reader);
         } else {
             return false;
+        }
+    }
+
+    /// A save state's save: guest memory gets the words of the inline QMD grids that it holds as
+    /// placeholders (Nx2ListSlots::LandQmdGrids). Returns how many QMDs held a slot.
+    size_t Nx2LandQmdGrids() {
+        if constexpr (requires { runtime.Nx2ForgetQmdGrids(); }) {
+            return runtime.Nx2LandQmdGrids(
+                [this](DAddr word) { return device_memory.template Read<u32>(word); },
+                [this](DAddr word, u32 value, u32 real) {
+                    if (!Tegra::Nx2ListIndirect::LandOwedWord(device_memory, word, value, real)) {
+                        return false;
+                    }
+                    const std::array<std::pair<DAddr, size_t>, 1> written{{{word, sizeof(u32)}}};
+                    ClaimCpuWrites(written);
+                    WriteMemory(word, sizeof(u32), true, true);
+                    return true;
+                });
+        } else {
+            return 0;
+        }
+    }
+
+    /// A save state's load: the holds of those QMDs end. Returns how many QMDs held a slot.
+    size_t Nx2ForgetQmdGrids() {
+        if constexpr (requires { runtime.Nx2ForgetQmdGrids(); }) {
+            return runtime.Nx2ForgetQmdGrids();
+        } else {
+            return 0;
+        }
+    }
+
+    /// How many GPU-written list words are owed over their placeholders.
+    [[nodiscard]] size_t Nx2OwedCount() const {
+        if constexpr (requires { runtime.Nx2OwedCount(); }) {
+            return runtime.Nx2OwedCount();
+        } else {
+            return 0;
         }
     }
 

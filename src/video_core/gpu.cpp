@@ -67,6 +67,7 @@ struct GPU::Impl {
         , use_nvdec{use_nvdec_}
         , shader_notify()
         , is_async{is_async_}
+        , first_address_space_id{MemoryManager::IdsGiven()}
     {}
 
     ~Impl() {
@@ -707,6 +708,7 @@ struct GPU::Impl {
     std::atomic<u32> applying_writes_count{};
 
     const bool is_async;
+    const size_t first_address_space_id;
 
     std::unique_ptr<Core::Frontend::GraphicsContext> cpu_context;
 
@@ -734,6 +736,10 @@ std::shared_ptr<Control::ChannelState> GPU::AllocateChannel() {
 
 void GPU::InitChannel(Control::ChannelState& to_init, u64 program_id) {
     impl->InitChannel(to_init, program_id);
+}
+
+size_t GPU::FirstAddressSpaceId() const {
+    return impl->first_address_space_id;
 }
 
 std::vector<std::shared_ptr<Control::ChannelState>> GPU::Channels() const {
@@ -896,6 +902,26 @@ bool GPU::HasSuspendedChannels() const {
     return impl->scheduler.HasPendingChannelsAnyThread();
 }
 
+std::vector<SuspendedChannelView> GPU::SuspendedChannelsNow() {
+    return impl->scheduler.DescribeSuspended();
+}
+
+void GPU::ForgetSuspendedChannels() {
+    impl->scheduler.ForgetSuspended();
+}
+
+std::vector<s32> GPU::SuspendedChannelOrder() const {
+    return impl->scheduler.SuspendedOrder();
+}
+
+void GPU::MarkSuspendedChannel(s32 bind_id) {
+    impl->scheduler.MarkSuspended(bind_id);
+}
+
+size_t GPU::DropDueComposites() {
+    return impl->due_composites.Drop();
+}
+
 bool GPU::UseNvdec() const {
     return impl->use_nvdec;
 }
@@ -944,6 +970,10 @@ void GPU::FlushRegion(DAddr addr, u64 size) {
 
 void GPU::RunInOrder(std::function<void()>&& func, bool before_later_reads) {
     impl->RunInOrder(std::move(func), before_later_reads);
+}
+
+void GPU::RunAtBoundary(std::function<void()>&& func) {
+    impl->gpu_thread.Run(std::move(func), true, false, true);
 }
 
 void GPU::MapInOrder(GPUVAddr gpu_addr, u64 size, std::function<void()>&& func) {

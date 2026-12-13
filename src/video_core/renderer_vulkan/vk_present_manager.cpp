@@ -452,6 +452,30 @@ void PresentManager::WaitPresent() {
     std::scoped_lock swapchain_lock{swapchain_mutex};
 }
 
+bool PresentManager::WaitPresentFor(std::chrono::milliseconds limit) {
+    if (!use_present_thread) {
+        return true;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    {
+        std::unique_lock queue_lock{queue_mutex};
+        if (!frame_cv.wait_until(queue_lock, deadline,
+                                 [this] { return present_queue.empty(); })) {
+            return false;
+        }
+    }
+    // As in WaitPresent: the last frame taken from the queue is presented once the swapchain
+    // mutex is free.
+    while (!swapchain_mutex.try_lock()) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    swapchain_mutex.unlock();
+    return true;
+}
+
 void PresentManager::PresentThread(std::stop_token token) {
     Common::SetCurrentThreadName("VulkanPresent");
     Common::SetCurrentThreadPriority(Common::ThreadPriority::High);

@@ -555,6 +555,21 @@ public:
         return nx2_list_slots.Owes(device_addr, size);
     }
 
+    /// How many list words are owed.
+    [[nodiscard]] size_t Nx2OwedCount() const {
+        return nx2_list_slots.OwedCount();
+    }
+
+    /// A save state's save and load (Nx2ListSlots::LandQmdGrids, ForgetQmdGrids).
+    template <typename ReadWord, typename Land>
+    size_t Nx2LandQmdGrids(ReadWord&& read, Land&& land) {
+        const BufferArena::ImmediateScope immediate{arena};
+        return nx2_list_slots.LandQmdGrids(read, land);
+    }
+    size_t Nx2ForgetQmdGrids() {
+        return nx2_list_slots.ForgetQmdGrids();
+    }
+
     /// The host GPU wrote [device_addr, +size): the owed list words there are owed no more.
     void Nx2ForgetOwed(DAddr device_addr, u64 size) {
         if (nx2_list_slots.HasOwed()) {

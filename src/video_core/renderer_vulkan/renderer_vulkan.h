@@ -78,6 +78,10 @@ public:
     [[nodiscard]] VideoCore::DlssStatus GetDlssStatus() const override;
 #endif
 
+    [[nodiscard]] bool WaitPresent(std::chrono::milliseconds limit) override {
+        return present_manager.WaitPresentFor(limit);
+    }
+
     void RequestGpuBusySample() override {
         scheduler.RequestGpuBusySample();
     }

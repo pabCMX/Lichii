@@ -105,6 +105,14 @@ inline constexpr u64 PokemonScarletNs2ProgramId = 0x0400A3D008C5C000ULL;
     return !image.dirty_ranges.empty() || !image.dirty_layers.empty();
 }
 
+/// A deleted image whose bytes stay in guest memory in the native GOB order leaves a native order
+/// mark (DeleteImage). A save state records the same marks for every live image.
+[[nodiscard]] inline bool LeavesNativeOrderMark(const ImageBase& image) {
+    return HasNativeGpuWrittenLayout(image) &&
+           False(image.flags & (ImageFlagBits::Sparse | ImageFlagBits::NonContiguous)) &&
+           UsesAllFormatHintedMaxwellGob(Settings::GetCurrentProgramID());
+}
+
 /// The Monolith Switch 2 Editions that hint the Maxwell GOB order on their colour textures: DE,
 /// XC2 and XC3 (the LUT titles) and X.
 [[nodiscard]] inline bool IsXenobladeSwitch2Title(u64 program_id) {
@@ -3347,7 +3355,12 @@ void TextureCache<P>::WriteDmaCopy(GPUVAddr src_addr, GPUVAddr dest_addr, size_t
 
 template <class P>
 bool TextureCache<P>::IsDownloadable(const ImageBase& image) const noexcept {
-    if (!image.IsSafeGpuCopy() || True(image.flags & (ImageFlagBits::Unbacked | ImageFlagBits::TrimmedLevels))) {
+    return image.IsSafeGpuCopy() && HasDownloadPath(image);
+}
+
+template <class P>
+bool TextureCache<P>::HasDownloadPath(const ImageBase& image) const noexcept {
+    if (True(image.flags & (ImageFlagBits::Unbacked | ImageFlagBits::TrimmedLevels))) {
         return false;
     }
     if (image.info.num_samples == 1) {
@@ -3391,6 +3404,150 @@ void TextureCache<P>::DownloadMemory(DAddr cpu_addr, size_t size) {
         }
         images.push_back(image_id);
     });
+    DownloadImages(images, landed);
+}
+
+template <class P>
+bool TextureCache<P>::WritesBackToItsMemory(const ImageBase& image) {
+    const std::shared_ptr<Tegra::MemoryManager> memory = WriteBackMemory(image);
+    if (!memory) {
+        return false;
+    }
+    if (True(image.flags &
+             (ImageFlagBits::Sparse | ImageFlagBits::NonContiguous | ImageFlagBits::Remapped))) {
+        return true;
+    }
+    return memory->GpuToCpuAddress(image.gpu_addr) == image.cpu_addr &&
+           memory->IsContinuousRange(image.gpu_addr, image.guest_size_bytes);
+}
+
+template <class P>
+VideoCore::GuestImageStats TextureCache<P>::FlushGuestImages() {
+    VideoCommon::GpuSplit::RenderOwned("TextureCache::FlushGuestImages");
+    VideoCore::GuestImageStats stats;
+    // As in DownloadMemory: the write-backs that wait for the GPU land in guest memory before
+    // the downloads, so the state holds them. One whose address space no longer maps its GPU
+    // range to its device range lands elsewhere: it counts as kept, which refuses the save.
+    using WritebackRanges::TickedRange;
+    boost::container::small_vector<TickedRange, 8> landed;
+    for (const AsyncOverlapDownload& download : async_overlap_downloads) {
+        if (download.cancelled) {
+            continue;
+        }
+        WritebackRanges::AppendLanded(landed, download.cpu_addr, download.size, download.tick,
+                                      download.keep, download.keep_ticks);
+        const auto memory = AddressSpaceMemory(download.address_space);
+        if (!memory || memory->GpuToCpuAddress(download.gpu_addr) != download.cpu_addr ||
+            !memory->IsContinuousRange(download.gpu_addr, download.size)) {
+            ++stats.kept_images;
+            stats.kept_bytes += download.size;
+        }
+    }
+    FinishAsyncOverlapDownloads(true);
+    std::vector<ImageId> images;
+    for (const auto [image_id, image] : slot_images) {
+        if (False(image->flags & ImageFlagBits::GpuModified)) {
+            continue;
+        }
+        if (!HasDownloadPath(*image)) {
+            ++stats.kept_images;
+            stats.kept_bytes += image->guest_size_bytes;
+            continue;
+        }
+        if (!IsDownloadable(*image)) {
+            // Written by the CPU since: guest memory has the newer data, and an upload waits.
+            continue;
+        }
+        if (!WritesBackToItsMemory(*image)) {
+            // No address space writes it to its device memory (WriteBackImage would fail or
+            // write other memory).
+            ++stats.kept_images;
+            stats.kept_bytes += image->guest_size_bytes;
+            continue;
+        }
+        image->flags &= ~ImageFlagBits::GpuModified;
+        if (False(image->flags & ImageFlagBits::Sparse)) {
+            ForgetReadTraps(image->cpu_addr, image->guest_size_bytes);
+        }
+        images.push_back(image_id);
+        ++stats.images;
+        stats.bytes += image->guest_size_bytes;
+    }
+    DownloadImages(images, landed);
+    return stats;
+}
+
+template <class P>
+VideoCore::GuestImageStats TextureCache<P>::ReloadGuestImages() {
+    VideoCommon::GpuSplit::RenderOwned("TextureCache::ReloadGuestImages");
+    VideoCore::GuestImageStats stats;
+    VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Invalidation);
+    // A load keeps no image contents. The save wrote every GPU-modified image to guest memory
+    // (or refused), so the restored memory holds them all: every image goes, with its decodes
+    // and unswizzles (DeleteImage drops them), and the game's next use makes it again from that
+    // memory, through the channel that uses it, as in a later boot. Nothing is refreshed or
+    // queued here.
+    CancelAsyncOverlapDownloads(0, u64{1} << 48);
+    overlap_writeback_ranges.clear();
+    overlap_writeback_ticks.clear();
+    std::vector<ImageId> images;
+    for (const auto [image_id, image] : slot_images) {
+        if (image_id != NULL_IMAGE_ID) {
+            images.push_back(image_id);
+        }
+    }
+    for (const ImageId image_id : images) {
+        Image& image = slot_images[image_id];
+        ++stats.images;
+        stats.bytes += image.guest_size_bytes;
+        if (True(image.flags & ImageFlagBits::Tracked)) {
+            UntrackImage(image, image_id);
+        }
+        if (True(image.flags & ImageFlagBits::Registered)) {
+            UnregisterImage(image_id);
+        }
+        trace_delete_reason = "state_load";
+        DeleteImage(image_id);
+    }
+    // An image made on these pages uploads guest memory again: the load put its data there.
+    ClearStale(0, size_t{1} << 48);
+    return stats;
+}
+
+template <class P>
+std::vector<std::pair<DAddr, u64>> TextureCache<P>::NativeOrderRuns() {
+    VideoCommon::GpuSplit::RenderOwned("TextureCache::NativeOrderRuns");
+    // The marks the machine would have if every image were deleted now, as a load deletes them:
+    // the marks there are, and the mark each image's deletion leaves.
+    std::vector<std::pair<DAddr, u64>> runs = native_order_pages.Runs();
+    for (const auto [image_id, image] : slot_images) {
+        if (image_id != NULL_IMAGE_ID && LeavesNativeOrderMark(*image)) {
+            runs.emplace_back(image->cpu_addr, image->guest_size_bytes);
+        }
+    }
+    std::ranges::sort(runs);
+    return runs;
+}
+
+template <class P>
+void TextureCache<P>::RestoreNativeOrderRuns(std::span<const std::pair<DAddr, u64>> runs) {
+    VideoCommon::GpuSplit::RenderOwned("TextureCache::RestoreNativeOrderRuns");
+    native_order_pages.Clear(0, u64{1} << 48, [this](DAddr addr, u64 size) {
+        device_memory.UpdatePagesCachedCount(addr, size, -1);
+    });
+    // As MarkNativeOrderAt: a CPU write over them reaches the cache and ends them.
+    for (const auto& [addr, size] : runs) {
+        native_order_pages.Mark(addr, size, [this](DAddr run_addr, u64 run_size) {
+            page_filter.Mark(run_addr, run_size);
+            device_memory.UpdatePagesCachedCount(run_addr, run_size, 1);
+        });
+    }
+}
+
+template <class P>
+void TextureCache<P>::DownloadImages(std::span<ImageId> images,
+                                     std::span<const WritebackRanges::TickedRange> landed) {
+    using WritebackRanges::TickedRange;
     if (images.empty()) {
         return;
     }
@@ -7093,9 +7250,7 @@ void TextureCache<P>::DeleteImage(ImageId image_id, bool immediate_delete) {
         trace_delete_downloaded = false;
     }
     VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Invalidation);
-    if (HasNativeGpuWrittenLayout(image) &&
-        False(image.flags & (ImageFlagBits::Sparse | ImageFlagBits::NonContiguous)) &&
-        UsesAllFormatHintedMaxwellGob(Settings::GetCurrentProgramID())) {
+    if (LeavesNativeOrderMark(image)) {
         native_order_pages.Mark(image.cpu_addr, image.guest_size_bytes,
                                 [this](DAddr addr, u64 size) {
                                     device_memory.UpdatePagesCachedCount(addr, size, 1);

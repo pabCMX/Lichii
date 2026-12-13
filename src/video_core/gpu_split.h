@@ -1028,6 +1028,12 @@ public:
     [[nodiscard]] bool RenderFollowerRunning() const {
         return render_thread.joinable();
     }
+    /// Whether the front's waits for the back also wait for GPURender to play what the back
+    /// posted (EDEN_NX2_RENDER_PLAYED, on by default with the render thread). A save state needs
+    /// it: its stop reaches the renderer only through Run, whose drain must cover GPURender.
+    [[nodiscard]] bool WaitsForRender() const {
+        return two_positions;
+    }
     /// The back, at a terminal draw: posts the draw's recording to GPURender.
     template <typename Packet>
     void PostRender(Packet&& packet) {
@@ -1083,6 +1089,10 @@ public:
         render_locks = locks;
     }
     void WaitRender(std::source_location site = std::source_location::current());
+    /// The front, after a Drain: waits until GPURender played every packet the back posted. A
+    /// drain can end before GPURender plays the back's idle hook (FlushDeferred), which the back
+    /// posts once it ran out of work, before it reports quiet.
+    void WaitRenderIdle();
 
     /// What the sender of an entry tells about the guest memory the back writes running it, for
     /// the front's reads of guest memory (WaitForWrites, MemoryWritesTarget).

@@ -124,6 +124,72 @@ void BufferCache<P>::RunGarbageCollector(bool aggressive_gc, u64 idle_frames) {
 }
 
 template <class P>
+std::pair<size_t, size_t> BufferCache<P>::DropAllBuffers(bool write_back) {
+    // A save: the memory image must hold the words, not their placeholders. Nothing lands a
+    // placeholder of a state that is loaded later, and an inline QMD that waits for its
+    // dependencies is read from guest memory again when it runs. A load: the owed words and the
+    // QMDs' slots belong to the time that the load throws away, and must not land in the memory
+    // of the state.
+    const size_t owed = Nx2OwedCount();
+    size_t qmd_grids;
+    if (write_back) {
+        Nx2LandOwed(0, ~u64{0});
+        qmd_grids = Nx2LandQmdGrids();
+    } else {
+        Nx2ForgetOwed(0, ~u64{0});
+        qmd_grids = Nx2ForgetQmdGrids();
+    }
+    std::vector<BufferId> all;
+    lru_cache.ForEachItemBelow(frame_tick, [&](BufferId buffer_id) { all.push_back(buffer_id); });
+    if (write_back) {
+        if constexpr (USE_MEMORY_MAPS) {
+            DownloadBuffersMemory(all);
+        } else {
+            for (const BufferId buffer_id : all) {
+                DownloadBufferMemory(slot_buffers[buffer_id]);
+            }
+        }
+    }
+    for (const BufferId buffer_id : all) {
+        Buffer& buffer = slot_buffers[buffer_id];
+        // What the GPU wrote and nobody downloaded is given up with the buffer.
+        memory_tracker.ForEachDownloadRangeAndClear(buffer.CpuAddr(), buffer.SizeBytes(),
+                                                    [](u64, u64) {});
+        DeleteBuffer(buffer_id);
+    }
+    uncommitted_gpu_modified_ranges.Clear();
+    gpu_modified_ranges.Clear();
+    for (auto& ranges : committed_gpu_modified_ranges) {
+        ranges.Clear();
+    }
+    cpu_read_ranges.Clear();
+    // These hold copies or hashes of guest memory as it was before the call.
+    for (auto& [channel_id, reuse] : channel_uniform_reuse) {
+        reuse->Reset();
+    }
+    native_indirect_hashes.clear();
+    ResetNativeUniformUploadHistory();
+    clean_upload_memos.fill({});
+    if constexpr (!IS_OPENGL) {
+        if (!write_back) {
+            // A load: guest memory gets the lists of the save. A copy of what the GPU wrote to
+            // a list page since must not be read in their place (Nx2ReadListCopy).
+            std::scoped_lock lock{nx2_list_mutex};
+            for (auto& [page, entry] : nx2_list_pages) {
+                entry.synced_writes = entry.writes;
+            }
+        }
+    }
+    return {owed, qmd_grids};
+}
+
+template <class P>
+bool BufferCache<P>::LandReadDownloads() {
+    WriteCompletedReadDownloads();
+    return read_downloads.empty();
+}
+
+template <class P>
 void BufferCache<P>::TickFrame() {
     // Homebrew console apps don't create or bind any channels, so this will be nullptr.
     if (!channel_state) {

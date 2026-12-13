@@ -6,10 +6,12 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <functional>
 #include <optional>
 #include <span>
 #include <utility>
+#include <vector>
 #include "common/common_types.h"
 #include "common/polyfill_thread.h"
 #include "common/settings.h"
@@ -394,5 +396,60 @@ public:
     virtual bool HasDrawTransformFeedback() {
         return false;
     }
+
+    /// Whether this renderer has the calls of a save state below. A save state on one without
+    /// them is refused.
+    virtual bool HasSaveStates() const {
+        return false;
+    }
+
+    /// A save state: waits until the fence thread ran the work of every fence queued so far
+    /// (downloads and query reports to guest memory, syncpoint signals), at every GPU accuracy,
+    /// and then lands the buffer cache's pending read downloads. After it nothing of the time
+    /// before writes guest memory. False when the fence thread takes longer than the limit or
+    /// a read download is left. Call it on the thread that owns the rasterizer.
+    virtual bool WaitFenceWork([[maybe_unused]] std::chrono::milliseconds limit) {
+        return true;
+    }
+
+    /// The host's side of the samples counter (occlusion queries) now, for a save state's report.
+    /// Call it on the thread that owns the rasterizer.
+    virtual SamplesCounterState SamplesCounter() {
+        return {};
+    }
+
+    /// Deletes every cached buffer, after the work that fences still hold. With write_back,
+    /// buffer data that only the host GPU has goes to guest memory first. Without it, that data
+    /// is given up. A save state calls it before it reads or writes guest memory: after it, no
+    /// cached buffer can write old data to guest memory. Images and shader entries stay.
+    /// Returns what guest memory still held placeholders of (Nx2ListIndirect): with write_back
+    /// the words land in guest memory, without it they are dropped. Call it on the thread that
+    /// owns the rasterizer.
+    virtual ListPlaceholders DropGuestBuffers([[maybe_unused]] bool write_back) {
+        return {};
+    }
+
+    /// A save state's save: the contents of every image that only the host GPU holds go to guest
+    /// memory, so the memory image has them. Call it after DropGuestBuffers, on the same thread.
+    virtual GuestImageStats FlushGuestImages() {
+        return {};
+    }
+
+    /// A save state's load: no image keeps its contents. Every image goes and is made again from
+    /// guest memory at its next use. Call it on the same thread.
+    virtual GuestImageStats ReloadGuestImages() {
+        return {};
+    }
+
+    /// A save state's save: the device ranges, (address, size), whose bytes are in the native
+    /// GOB order once every image is deleted, as a load deletes them. Call it on the thread that
+    /// owns the rasterizer.
+    virtual std::vector<std::pair<DAddr, u64>> NativeOrderRuns() {
+        return {};
+    }
+
+    /// A save state's load, after ReloadGuestImages: those ranges are those of the save. Call it
+    /// on the same thread.
+    virtual void RestoreNativeOrderRuns([[maybe_unused]] std::span<const std::pair<DAddr, u64>> runs) {}
 };
 } // namespace VideoCore

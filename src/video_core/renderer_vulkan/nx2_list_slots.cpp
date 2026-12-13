@@ -161,6 +161,18 @@ void Nx2ListSlots::NoteInlineQmdGrid(DAddr device_addr, u32 x, u32 y, u32 z) {
     }
 }
 
+size_t Nx2ListSlots::ForgetQmdGrids() {
+    const size_t count = qmd_slots.size();
+    for (const auto& [device_addr, slots] : std::exchange(qmd_slots, {})) {
+        for (const u32 slot : slots) {
+            if (slot != NoEntry) {
+                Release(slot);
+            }
+        }
+    }
+    return count;
+}
+
 void Nx2ListSlots::Read(std::span<const u32> slots, std::span<u32> words) {
     std::ranges::fill(words, 0U);
     if (!buffer) {

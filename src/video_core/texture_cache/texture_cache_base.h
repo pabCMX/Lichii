@@ -21,6 +21,7 @@
 // TODO: find out which don't require stable iters
 #include <unordered_map>
 #include "video_core/page_filter.h"
+#include "video_core/rasterizer_download_area.h"
 #include "common/container/unordered_map.h"
 #include "common/container/unordered_set.h"
 #include <vector>
@@ -555,6 +556,18 @@ public:
     /// Download contents of host images to guest memory in a region
     void DownloadMemory(DAddr cpu_addr, size_t size);
 
+    /// Save states (RasterizerInterface::FlushGuestImages, ReloadGuestImages). The flush
+    /// downloads every GPU-modified image, as DownloadMemory does for a region. The reload
+    /// deletes every image: each is made again from guest memory at its next use. It drops the
+    /// stale page marks: guest memory is whole after a load.
+    VideoCore::GuestImageStats FlushGuestImages();
+    VideoCore::GuestImageStats ReloadGuestImages();
+    /// Save states: the native order marks the cache would have if every image were deleted now
+    /// (LeavesNativeOrderMark), as runs. A load puts back those of its save (after
+    /// ReloadGuestImages, which clears them).
+    [[nodiscard]] std::vector<std::pair<DAddr, u64>> NativeOrderRuns();
+    void RestoreNativeOrderRuns(std::span<const std::pair<DAddr, u64>> runs);
+
     std::optional<VideoCore::RasterizerDownloadArea> GetFlushArea(DAddr cpu_addr, u64 size);
 
     /// Remove images in a region
@@ -709,6 +722,15 @@ private:
 
     /// Refresh the contents (pixel data) of an image
     [[nodiscard]] bool IsDownloadable(const ImageBase& image) const noexcept;
+
+    /// Whether the host image has all its data and a way to copy it to guest memory. A save
+    /// state can save and reload such an image.
+    [[nodiscard]] bool HasDownloadPath(const ImageBase& image) const noexcept;
+
+    /// Downloads these images to guest memory, the oldest modification first. A range in
+    /// `landed` that a write-back with a newer tick put there keeps that data.
+    void DownloadImages(std::span<ImageId> images,
+                        std::span<const WritebackRanges::TickedRange> landed = {});
 
     void RefreshContents(Image& image, ImageId image_id);
     void NoteHostOutOfMemory(std::string_view operation, const ImageBase& image);
@@ -1092,6 +1114,11 @@ private:
     /// The memory manager a downloaded image is written back through (see WriteBackMemory), or
     /// null when no live address space maps it.
     std::shared_ptr<Tegra::MemoryManager> WriteBackMemory(const ImageBase& image);
+    /// Save states: whether WriteBackMemory writes the image to the device memory it was made
+    /// on. For an image on one device range the address space must map its GPU range there; the
+    /// device pages of a sparse, non-contiguous or remapped one are not known, and any live
+    /// address space WriteBackMemory finds counts.
+    [[nodiscard]] bool WritesBackToItsMemory(const ImageBase& image);
     /// Swizzles a downloaded image into guest memory through WriteBackMemory's memory manager and
     /// clears its stale pages. False, writing nothing, when there is none.
     bool WriteBackImage(const ImageBase& image, std::span<const BufferImageCopy> copies,

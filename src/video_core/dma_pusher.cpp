@@ -8,7 +8,9 @@
 #include <bit>
 #include <cstdlib>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <thread>
 #include <utility>
@@ -19,6 +21,7 @@
 #endif
 
 #include "common/assert.h"
+#include "common/savestate/plain_pack.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "common/thread.h"
@@ -349,6 +352,238 @@ DmaPusher::~DmaPusher() {
     WaitForSnapshotCopies();
     dma_pushbuffer.clear();
     CommandWordsPool::Trim();
+}
+
+SuspendedChannelView DmaPusher::DescribeSuspension() {
+    SuspendedChannelView view{};
+    view.sync_pending = signal_sync && !synced.load(std::memory_order_acquire);
+    view.mid_command = dma_state.method_count != 0 || !parked_methods.empty();
+    if (channel_state.payload) {
+        const auto& payload = *channel_state.payload;
+        view.upload_in_flight = payload.maxwell_3d.UploadInFlight() ||
+                                payload.kepler_compute.UploadInFlight() ||
+                                payload.kepler_memory.UploadInFlight();
+    }
+    view.split_active = VideoCommon::GpuSplit::Get().Active();
+    if (pending_list_tick) {
+        view.list_copy = true;
+        return view;
+    }
+    puller.DescribeAcquire(*this, view);
+    return view;
+}
+
+namespace {
+
+/// The layout of DmaPusher::SaveWaitingState. A new layout gets a new number.
+constexpr u32 WaitingStateLayout = 1;
+/// Limits of a state that fits, on the save and the load: more is a damaged file.
+constexpr u64 MaxWaitingLists = 4096;
+constexpr u64 MaxWaitingEntries = 1U << 20;
+/// Command words of all the lists of a channel (the room a restore gives their copies).
+constexpr u64 MaxWaitingWords = 1ULL << 22;
+constexpr u32 MaxSubchannels = 8;
+/// Puller GpuSemaphoreOperation: the acquires a channel can wait at.
+constexpr bool IsAcquireOperation(u32 operation) {
+    return operation == 0x1 || operation == 0x4 || operation == 0x8;
+}
+
+} // Anonymous namespace
+
+std::optional<std::vector<u8>> DmaPusher::SaveWaitingState() const {
+    const auto wait = puller.PendingAcquireWait();
+    if (!wait || pending_list_tick || dma_pushbuffer.empty() ||
+        dma_pushbuffer.size() > MaxWaitingLists) {
+        return std::nullopt;
+    }
+    // The limits that RestoreWaitingState checks, so a state that is saved also loads.
+    u64 words = 0;
+    for (const CommandList& list : dma_pushbuffer) {
+        for (const CommandListHeader& header : list.command_lists) {
+            words += header.size;
+        }
+        if (list.command_lists.size() > MaxWaitingEntries ||
+            list.prefetch_command_list.size() > MaxWaitingEntries || words > MaxWaitingWords) {
+            return std::nullopt;
+        }
+    }
+    if (!dma_pushbuffer.front().prefetch_command_list.empty() && dma_pushbuffer_subindex != 0) {
+        return std::nullopt;
+    }
+    if (parked_methods.size() > MaxParkedMethods ||
+        std::ranges::any_of(parked_methods, [](const ParkedMethod& method) {
+            return method.subchannel >= MaxSubchannels;
+        }) ||
+        !IsAcquireOperation(wait->operation)) {
+        return std::nullopt;
+    }
+    Common::SaveState::Packer out;
+    Pack(out, WaitingStateLayout);
+    Pack(out, waiting_rank);
+    Pack(out, u64{wait->address});
+    Pack(out, wait->value);
+    Pack(out, wait->operation);
+    Pack(out, u64{dma_pushbuffer_subindex});
+    Pack(out, u64{command_resume_offset});
+    Pack(out, u64{dma_pushbuffer.size()});
+    for (const CommandList& list : dma_pushbuffer) {
+        // Whether the list had submit-time copies (EDEN_NX2_PB_SNAPSHOT): a restored one gets
+        // room for them only then.
+        Pack(out, u32{list.submitted_offsets.empty() ? 0U : 1U});
+        Pack(out, u64{list.command_lists.size()});
+        for (const CommandListHeader& header : list.command_lists) {
+            Pack(out, header.raw);
+        }
+        Pack(out, u64{list.prefetch_command_list.size()});
+        for (const CommandHeader& word : list.prefetch_command_list) {
+            Pack(out, word.argument);
+        }
+    }
+    Pack(out, u64{parked_methods.size()});
+    for (const ParkedMethod& parked : parked_methods) {
+        Pack(out, parked.method);
+        Pack(out, parked.subchannel);
+        Pack(out, parked.method_count);
+        Pack(out, u32{parked.non_incrementing ? 1U : 0U});
+        Pack(out, u32{parked.increment_once ? 1U : 0U});
+        Pack(out, u64{parked.resume_address});
+    }
+    Pack(out, u64{split_method_end});
+    return std::move(out.bytes);
+}
+
+bool DmaPusher::RestoreWaitingState(std::span<const u8> bytes) {
+    Common::SaveState::Unpacker in{bytes};
+    u32 layout{};
+    u32 rank{};
+    u64 address{};
+    Engines::Puller::AcquireWait wait{};
+    u64 subindex{};
+    u64 resume_offset{};
+    u64 list_count{};
+    if (!Unpack(in, layout) || layout != WaitingStateLayout || !Unpack(in, rank) ||
+        !Unpack(in, address) || !Unpack(in, wait.value) || !Unpack(in, wait.operation) ||
+        !IsAcquireOperation(wait.operation) || !Unpack(in, subindex) ||
+        !Unpack(in, resume_offset) || !Unpack(in, list_count) || list_count == 0 ||
+        list_count > MaxWaitingLists) {
+        return false;
+    }
+    wait.address = address;
+    std::deque<CommandList> lists;
+    // All lists' words, below one limit before any room for them is made.
+    u64 total = 0;
+    for (u64 i = 0; i < list_count; ++i) {
+        u32 had_copies{};
+        u64 entries{};
+        if (!Unpack(in, had_copies) || had_copies > 1 || !Unpack(in, entries) ||
+            entries > MaxWaitingEntries) {
+            return false;
+        }
+        CommandList list{static_cast<size_t>(entries), boost::container::default_init};
+        const u64 first_word = total;
+        for (CommandListHeader& header : list.command_lists) {
+            if (!Unpack(in, header.raw)) {
+                return false;
+            }
+            if (had_copies != 0) {
+                // The entries read their words from memory until the resume copies them (Step).
+                list.submitted_offsets.push_back(static_cast<u32>(total - first_word));
+            }
+            total += header.size;
+            if (total > MaxWaitingWords) {
+                return false;
+            }
+        }
+        if (had_copies != 0) {
+            list.submitted_words.resize(static_cast<size_t>(total - first_word));
+        }
+        u64 prefetch{};
+        if (!Unpack(in, prefetch) || prefetch > MaxWaitingEntries) {
+            return false;
+        }
+        list.prefetch_command_list.resize(static_cast<size_t>(prefetch));
+        for (CommandHeader& word : list.prefetch_command_list) {
+            if (!Unpack(in, word.argument)) {
+                return false;
+            }
+        }
+        lists.push_back(std::move(list));
+    }
+    u64 parked_count{};
+    if (!Unpack(in, parked_count) || parked_count > MaxParkedMethods) {
+        return false;
+    }
+    std::vector<ParkedMethod> parked(static_cast<size_t>(parked_count));
+    for (ParkedMethod& method : parked) {
+        u32 non_incrementing{};
+        u32 increment_once{};
+        u64 resume_address{};
+        if (!Unpack(in, method.method) || !Unpack(in, method.subchannel) ||
+            !Unpack(in, method.method_count) || !Unpack(in, non_incrementing) ||
+            !Unpack(in, increment_once) || !Unpack(in, resume_address)) {
+            return false;
+        }
+        if (method.subchannel >= MaxSubchannels) {
+            return false;
+        }
+        method.non_incrementing = non_incrementing != 0;
+        method.increment_once = increment_once != 0;
+        method.resume_address = resume_address;
+    }
+    u64 method_end{};
+    if (!Unpack(in, method_end) || !in.Done()) {
+        return false;
+    }
+    const CommandList& first = lists.front();
+    // A prefetch list is parsed whole: its position is at entry 0 (Step resets no index there).
+    const bool position_fits =
+        first.prefetch_command_list.empty()
+            ? subindex < first.command_lists.size() &&
+                  resume_offset <= first.command_lists[subindex].size
+            : subindex == 0 && resume_offset <= first.prefetch_command_list.size();
+    if (!position_fits) {
+        return false;
+    }
+    // Odd while suspended (CommandList::snapshot_suspensions): the lists count as copied during
+    // the suspension, and the resume copies their words from memory.
+    if ((suspensions.load(std::memory_order_relaxed) & 1) == 0) {
+        suspensions.fetch_add(1, std::memory_order_release);
+    }
+    const u64 now = suspensions.load(std::memory_order_relaxed);
+    for (CommandList& list : lists) {
+        list.snapshot_suspensions = now;
+    }
+    dma_pushbuffer = std::move(lists);
+    dma_pushbuffer_subindex = static_cast<size_t>(subindex);
+    command_resume_offset = static_cast<size_t>(resume_offset);
+    parked_methods = std::move(parked);
+    split_method_end = method_end;
+    waiting_rank = rank;
+    puller.RestoreAcquire(*this, wait);
+    return true;
+}
+
+void DmaPusher::DropWaitingState() {
+    const bool waited = puller.HasPendingAcquire() || pending_list_tick.has_value() ||
+                        !dma_pushbuffer.empty();
+    if (!waited) {
+        return;
+    }
+    // Jobs of the snapshot copier point into dma_pushbuffer.
+    WaitForSnapshotCopies();
+    if (puller.HasPendingAcquire()) {
+        puller.DropAcquire();
+        // Even again: no suspension.
+        suspensions.fetch_add(1, std::memory_order_release);
+    }
+    dma_pushbuffer.clear();
+    dma_pushbuffer_subindex = 0;
+    command_resume_offset = 0;
+    pending_list_tick.reset();
+    resumed_list_read = false;
+    list_trace_wait_start = 0;
+    parked_methods.clear();
+    split_method_end = 0;
 }
 
 bool DmaPusher::CanResumeAcquire() {

@@ -266,12 +266,60 @@ public:
         return it->second.value;
     }
 
+    /// Read without its cleanup: the table stays as it is. For logs.
+    std::optional<u32> Peek(u64 device_address, u32 guest) const {
+        if (!has_words.load(std::memory_order_acquire)) {
+            return std::nullopt;
+        }
+        std::scoped_lock lock{mutex};
+        const auto it = words.find(device_address & ~u64{3});
+        if (it == words.end() || it->second.guest != guest) {
+            return std::nullopt;
+        }
+        return it->second.value;
+    }
+
     void Clear() {
         std::scoped_lock lock{mutex};
         direct_words.clear();
         words.clear();
         has_direct.store(false, std::memory_order_release);
         has_words.store(false, std::memory_order_release);
+    }
+
+    /// The table as a GPU state keeps it (GpuTrace::StateAccess): it is not in guest memory, and
+    /// GPU acquires read it. Each list is in the order of the addresses.
+    struct SavedWord {
+        u64 device_address;
+        u32 value;
+        u32 guest;
+    };
+    struct Saved {
+        std::vector<u64> direct_words;
+        std::vector<SavedWord> words;
+    };
+    [[nodiscard]] Saved Save() const {
+        std::scoped_lock lock{mutex};
+        Saved saved;
+        saved.direct_words.assign(direct_words.begin(), direct_words.end());
+        std::ranges::sort(saved.direct_words);
+        for (const auto& [address, word] : words) {
+            saved.words.push_back({address, word.value, word.guest});
+        }
+        std::ranges::sort(saved.words, {}, &SavedWord::device_address);
+        return saved;
+    }
+    /// Replaces the table by a saved one.
+    void Load(const Saved& saved) {
+        std::scoped_lock lock{mutex};
+        direct_words.clear();
+        direct_words.insert(saved.direct_words.begin(), saved.direct_words.end());
+        words.clear();
+        for (const SavedWord& word : saved.words) {
+            words.insert_or_assign(word.device_address, Word{word.value, word.guest});
+        }
+        has_direct.store(!direct_words.empty(), std::memory_order_release);
+        has_words.store(!words.empty(), std::memory_order_release);
     }
 
 private:
