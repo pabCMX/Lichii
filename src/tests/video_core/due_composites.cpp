@@ -206,3 +206,24 @@ TEST_CASE("A present's completion runs on the owner after its composite",
         REQUIRE(thread == presents.owner.Id());
     }
 }
+
+TEST_CASE("Dropped presents neither composite nor complete", "[video_core][due_composites]") {
+    // A save state load drops the presents of the time before it (GPU::DropDueComposites).
+    DueComposites due;
+    std::vector<DAddr> shown;
+    bool done = false;
+    const auto composite = [&shown](const DueComposites::Layers& layers) {
+        shown.push_back(layers[0].address);
+    };
+    const DueComposites::Layers layers{Tegra::FramebufferConfig{.address = 0x1000}};
+    due.Reached(layers, false, composite, [] {}, [&done] { done = true; });
+    due.Reached(layers, false, composite, [] {}, [&done] { done = true; });
+    CHECK(due.Drop() == 2);
+    due.Run(composite);
+    CHECK(shown.empty());
+    CHECK_FALSE(done);
+    // A present due after the drop composites as before.
+    const DueComposites::Layers later{Tegra::FramebufferConfig{.address = 0x2000}};
+    due.Reached(later, true, composite, [] {});
+    CHECK(shown == std::vector<DAddr>{0x2000});
+}

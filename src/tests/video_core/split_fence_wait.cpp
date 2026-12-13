@@ -56,6 +56,8 @@ struct Submission {
     std::mutex mutex;
     std::condition_variable cv;
     u64 submitted{};
+    /// The host GPU does not reach the queued fences.
+    bool blocked{};
     std::atomic<bool> timed_out{};
     bool wrong_owner{};
     std::atomic<bool> destroyed{};            ///< The derived destructor's body has ended
@@ -117,7 +119,9 @@ protected:
     void SubmitDeferredWork() override {
         std::scoped_lock lock{submission.mutex};
         submission.wrong_owner |= std::this_thread::get_id() != submission.owner;
-        submission.submitted = queued;
+        if (!submission.blocked) {
+            submission.submitted = queued;
+        }
         ++submissions;
         submission.cv.notify_all();
     }
@@ -191,6 +195,44 @@ TEST_CASE("Immediate fence waits still submit outstanding work", "[video_core][s
         REQUIRE_FALSE(submission.wrong_owner);
     }
     REQUIRE(callback.load());
+}
+
+TEST_CASE("The fence work wait ends after the older fences ran, also with immediate fences",
+          "[video_core][split_fence_wait]") {
+    ScopedSystemTestContext context;
+    Core::System system;
+    Tegra::GPU gpu{system, false, false};
+    Null::RasterizerNull rasterizer{gpu};
+    Cache texture, buffer, query;
+    Submission submission;
+    const auto previous = Settings::values.gpu_fence_behavior.GetValue();
+    const auto previous_accuracy = Settings::values.current_gpu_accuracy;
+    SCOPE_EXIT {
+        Settings::values.gpu_fence_behavior.SetValue(previous);
+        Settings::values.current_gpu_accuracy = previous_accuracy;
+    };
+    Settings::values.gpu_fence_behavior.SetValue(Settings::GpuFenceBehavior::Default);
+    Settings::values.current_gpu_accuracy = Settings::GpuAccuracy::Low;
+    std::atomic<bool> ran{};
+    {
+        FenceManager manager{rasterizer, gpu, texture, buffer, query, submission};
+        {
+            std::scoped_lock lock{submission.mutex};
+            submission.blocked = true;
+        }
+        // An older fence with work, which the host GPU has not reached.
+        manager.SyncOperation([&] { ran.store(true); });
+        manager.SignalFence([] {});
+        REQUIRE_FALSE(manager.WaitFenceWork(std::chrono::milliseconds{50}));
+        REQUIRE_FALSE(ran.load());
+        {
+            std::scoped_lock lock{submission.mutex};
+            submission.blocked = false;
+        }
+        REQUIRE(manager.WaitFenceWork(std::chrono::seconds{2}));
+        REQUIRE(ran.load());
+        REQUIRE_FALSE(submission.timed_out.load());
+    }
 }
 
 TEST_CASE("A forced fence wait under Immediate fences waits for the fences before it",

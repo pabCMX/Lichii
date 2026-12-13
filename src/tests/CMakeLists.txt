@@ -14,6 +14,14 @@ add_executable(tests
     common/atomic_ref.cpp
     common/cpu_features.cpp
     common/thread_worker.cpp
+    common/savestate.cpp
+    common/savestate_maps.cpp
+    common/savestate_pack.cpp
+    common/savestate_pointers.cpp
+    common/savestate_prefill.cpp
+    common/savestate_progress.cpp
+    common/savestate_store.cpp
+    lichii/save_state_actions.cpp
     lichii/vibration_strengths.cpp
     lichii/vulkan_device_selection.cpp
     core/guest_ns_to_host_ns.cpp
@@ -70,6 +78,17 @@ add_executable(tests
     core/steady_clock_base_time.cpp
     core/nx2_gpu_only_regions.cpp
     core/nx2_decoder_image_pool.cpp
+    core/savestate_capture.cpp
+    core/savestate_packed_entries.h
+    core/savestate_census.cpp
+    core/savestate_census.h
+    core/savestate_domain_rebuild.cpp
+    core/savestate_gate.cpp
+    core/savestate_kernel_image.cpp
+    core/savestate_prefill_policy.cpp
+    core/savestate_stop.cpp
+    core/savestate_threads.cpp
+    core/savestate_timers.cpp
     core/nx2_hdr_notifications.cpp
     core/nx2_video_ready.cpp
     core/general_channel.cpp
@@ -489,6 +508,7 @@ add_executable(tests
     core/priority_queue.cpp
     core/internal_network/network.cpp
     core/bsd_sockopt_ipc.cpp
+    core/bsd_savestate.cpp
     core/bsd_ipv6_ipc.cpp
     core/bsd_airplane_loopback_ipc.cpp
     core/block_game_network.cpp

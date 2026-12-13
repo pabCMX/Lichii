@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <optional>
+#include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -90,4 +92,28 @@ TEST_CASE("Nx2SemaphoreMirror finds every region, past the first 32", "[video_co
     CHECK(Tegra::Nx2SemaphoreMirror(start(count - 2) + 0x1010) == start(count - 2) + 0x10);
     Tegra::Nx2ClearSemaphoreRegions();
     CHECK(Tegra::Nx2SemaphoreMirror(start(40) + 0x1010) == 0);
+}
+
+TEST_CASE("Nx2DirectReleaseWords: saved words are there again once they are loaded",
+          "[video_core][nx2]") {
+    constexpr u64 region = 0x2106027000;
+    auto& words = Tegra::Nx2DirectReleaseWords::Get();
+    Tegra::Nx2ClearSemaphoreRegions();
+    Tegra::Nx2AddSemaphoreRegion(region);
+    words.Note(region + 0x40);
+    words.Note(region);
+
+    const auto saved = words.Save();
+    CHECK(saved == std::vector<u64>{region, region + 0x40});
+    words.Clear();
+    words.Note(region + 0x80);
+
+    words.Load(saved);
+    CHECK(words.Contains(region));
+    CHECK(words.Contains(region + 0x40));
+    // Noted after the save.
+    CHECK_FALSE(words.Contains(region + 0x80));
+    words.Load({});
+    CHECK_FALSE(words.Contains(region));
+    Tegra::Nx2ClearSemaphoreRegions();
 }

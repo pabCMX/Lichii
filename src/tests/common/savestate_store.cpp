@@ -1,0 +1,669 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <algorithm>
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <random>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <catch2/catch_test_macros.hpp>
+#include <fmt/format.h>
+
+#ifdef __linux__
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+#include "common/savestate/memory_image.h"
+#include "tests/common/temp_file.h"
+
+namespace Common::SaveState {
+
+namespace {
+
+constexpr size_t Page = 4096;
+
+std::filesystem::path TableOf(const std::filesystem::path& root, const std::string& slot) {
+    return root / slot / "memory.bin";
+}
+
+/// A save of `memory` to the store in `root`, with the slot table of `slot`.
+MemoryImageStats Save(const std::filesystem::path& root, const std::string& slot,
+                      const std::vector<u8>& memory, std::vector<MemoryRange> ranges = {}) {
+    if (ranges.empty()) {
+        ranges = {{0, memory.size()}};
+    }
+    std::filesystem::create_directories(root / slot);
+    MemoryImageStats stats;
+    std::string error;
+    PendingImage pending;
+    REQUIRE(WriteMemoryImage(root, memory.data(), ranges, pending, stats, error));
+    REQUIRE(CommitMemoryImage(pending, TableOf(root, slot), stats, error));
+    pending.Settle();
+    return stats;
+}
+
+MemoryImageStats Restore(const std::filesystem::path& root, const std::string& slot,
+                         std::vector<u8>& memory, std::vector<MemoryRange>* restored = nullptr) {
+    MemoryImageStats stats;
+    std::string error;
+    REQUIRE(RestoreMemoryImage(TableOf(root, slot), memory.data(), memory.size(), stats, error,
+                               restored));
+    return stats;
+}
+
+/// Pages of random data, which does not pack, with every 4th page zero.
+std::vector<u8> RandomPages(size_t pages, u64 seed) {
+    std::vector<u8> memory(pages * Page);
+    std::mt19937_64 rng{seed};
+    for (size_t page = 0; page < pages; ++page) {
+        if (page % 4 == 3) {
+            continue;
+        }
+        for (size_t at = page * Page; at < (page + 1) * Page; at += 8) {
+            const u64 word = rng();
+            std::memcpy(&memory[at], &word, 8);
+        }
+    }
+    return memory;
+}
+
+/// Gives the page new random content.
+void ChangePage(std::vector<u8>& memory, size_t page, u64 seed) {
+    std::mt19937_64 rng{seed};
+    for (size_t at = page * Page; at < (page + 1) * Page; at += 8) {
+        const u64 word = rng();
+        std::memcpy(&memory[at], &word, 8);
+    }
+}
+
+u64 StoreBytes(const std::filesystem::path& root) {
+    u64 bytes = 0;
+    for (const auto& entry : std::filesystem::directory_iterator{root / "#store"}) {
+        bytes += entry.file_size();
+    }
+    return bytes;
+}
+
+std::vector<std::filesystem::path> Packs(const std::filesystem::path& root) {
+    std::vector<std::filesystem::path> packs;
+    for (const auto& entry : std::filesystem::directory_iterator{root / "#store"}) {
+        if (entry.path().filename().string().starts_with("pack-")) {
+            packs.push_back(entry.path());
+        }
+    }
+    std::sort(packs.begin(), packs.end());
+    return packs;
+}
+
+/// Fails pack writes by `fail` while it lives (SetPackWriteFailuresForTests).
+struct PackWriteFailures {
+    explicit PackWriteFailures(std::function<u32()> fail) {
+        SetPackWriteFailuresForTests(std::move(fail));
+    }
+    ~PackWriteFailures() {
+        SetPackWriteFailuresForTests({});
+    }
+    PackWriteFailures(const PackWriteFailures&) = delete;
+    PackWriteFailures& operator=(const PackWriteFailures&) = delete;
+};
+
+} // Anonymous namespace
+
+TEST_CASE("A restore uses the table it checked for this load only", "[common][savestate]") {
+    const TestTempFolder root{"store-checked-table"};
+    const auto saved = RandomPages(8, 42);
+    Save(root.path, "slot-1", saved);
+    const auto path = TableOf(root.path, "slot-1");
+    std::vector<u8> memory(saved.size(), 0xff);
+    MemoryImageStats stats;
+    std::string error;
+    {
+        MemoryStoreLock lock{path};
+        REQUIRE(lock.ReadRanges(memory.size(), error));
+        // A second read of the slot would now fail. The checked table still names the same packs.
+        REQUIRE(std::filesystem::remove(path));
+        CHECK_FALSE(lock.Restore(memory.data(), memory.size() - Page, stats, error));
+        CHECK(memory.front() == 0xff);
+        REQUIRE(lock.Restore(memory.data(), memory.size(), stats, error));
+        CHECK(memory == saved);
+    }
+    CHECK_FALSE(ReadMemoryImageRanges(path, memory.size(), error));
+}
+
+TEST_CASE("A restore rejects a table checked before a nested store commit", "[common][savestate]") {
+    const TestTempFolder root{"store-revision"};
+    const auto saved = RandomPages(8, 42);
+    Save(root.path, "slot-1", saved);
+    std::vector<u8> memory(saved.size(), 0xff);
+    MemoryImageStats stats;
+    std::string error;
+    {
+        MemoryStoreLock lock{TableOf(root.path, "slot-1")};
+        REQUIRE(lock.ReadRanges(memory.size(), error));
+        // This thread can commit a second slot under the same store lock.
+        Save(root.path, "slot-2", RandomPages(8, 43));
+        CHECK_FALSE(lock.Restore(memory.data(), memory.size(), stats, error));
+        CHECK(memory.front() == 0xff);
+    }
+    Restore(root.path, "slot-1", memory);
+    CHECK(memory == saved);
+}
+
+TEST_CASE("Save state store: restore gives the saved memory back", "[common][savestate]") {
+    const TestTempFolder root{"store-restore"};
+    // 3 MiB: random data, text that packs, and zeros. Two ranges with a gap, the second one
+    // not a multiple of the block size.
+    std::vector<u8> memory(3 * 1024 * 1024);
+    std::mt19937 rng{1234};
+    for (size_t i = 0; i < 700 * 1024; ++i) {
+        memory[i] = static_cast<u8>(rng());
+    }
+    for (size_t i = 700 * 1024; i < 1500 * 1024; ++i) {
+        memory[i] = static_cast<u8>('a' + i % 7);
+    }
+    const std::vector<MemoryRange> ranges{{0, 1024 * 1024}, {1280 * 1024, 1000 * 1024 + 4096}};
+    const std::vector<u8> saved = memory;
+    const MemoryImageStats save = Save(root.path, "slot-1", memory, ranges);
+    CHECK(save.pages == (1024 + 1004) / 4);
+    CHECK(save.zero_pages + save.new_pages + save.shared_pages == save.pages);
+    // The text pages are 7 different pages over and over: the store has each of them once.
+    CHECK(save.shared_in_save_pages > 100);
+    CHECK(save.added_bytes < 800 * 1024);
+    std::string error;
+    const auto read_ranges = ReadMemoryImageRanges(TableOf(root.path, "slot-1"), memory.size(), error);
+    REQUIRE(read_ranges.has_value());
+    CHECK(*read_ranges == ranges);
+
+    // Nothing changed: nothing is written back. A load holds the store's lock before its stop,
+    // and the restore in the same thread uses that lock.
+    {
+        const MemoryStoreLock lock{TableOf(root.path, "slot-1")};
+        CHECK(Restore(root.path, "slot-1", memory).restored_blocks == 0);
+    }
+    CHECK((memory == saved));
+
+    // A random page, a text page, a zero page, the last zero page of the second range, and the
+    // gap between the ranges change.
+    memory[5] ^= 0xff;
+    memory[800 * 1024] ^= 0xff;
+    memory[2000 * 1024] = 7;
+    memory[1280 * 1024 + 1004 * 1024 - 1] = 8;
+    memory[1100 * 1024] = 9;
+    std::vector<MemoryRange> restored;
+    const MemoryImageStats load = Restore(root.path, "slot-1", memory, &restored);
+    CHECK(load.fetched_pages == 2);
+    CHECK(load.zeroed_pages == 2);
+    CHECK((restored == std::vector<MemoryRange>{{0, 4096},
+                                                {800 * 1024, 4096},
+                                                {2000 * 1024, 4096},
+                                                {1280 * 1024 + 1000 * 1024, 4096}}));
+    // Memory outside the ranges is not part of the image.
+    CHECK(memory[1100 * 1024] == 9);
+    memory[1100 * 1024] = saved[1100 * 1024];
+    CHECK((memory == saved));
+
+    // The ranges do not fit a smaller memory.
+    MemoryImageStats stats;
+    CHECK(!ReadMemoryImageRanges(TableOf(root.path, "slot-1"), 2 * 1024 * 1024, error));
+    CHECK(!RestoreMemoryImage(TableOf(root.path, "slot-1"), memory.data(), 2 * 1024 * 1024, stats,
+                              error));
+    ForgetMemoryStores();
+}
+
+TEST_CASE("Save state store: content that the store has is not stored again",
+          "[common][savestate]") {
+    const TestTempFolder root{"store-shared"};
+    std::vector<u8> memory = RandomPages(400, 5);
+    const MemoryImageStats first = Save(root.path, "slot-1", memory);
+    CHECK(first.zero_pages == 100);
+    CHECK(first.new_pages == 300);
+    const u64 store_after_first = StoreBytes(root.path);
+
+    // The same content in another slot adds nothing to the store.
+    const MemoryImageStats second = Save(root.path, "slot-2", memory);
+    CHECK(second.new_pages == 0);
+    CHECK(second.shared_pages == 300);
+    CHECK(second.added_bytes == 0);
+    CHECK(StoreBytes(root.path) - store_after_first < 64 * 1024);
+
+    // Only the 30 changed pages need new entries.
+    for (size_t page = 0; page < 30; ++page) {
+        ChangePage(memory, page * 13, 100 + page);
+    }
+    const MemoryImageStats third = Save(root.path, "slot-3", memory);
+    CHECK(third.new_pages == 30);
+
+    // Each slot gives its own memory back.
+    std::vector<u8> check(memory.size(), 0x5a);
+    Restore(root.path, "slot-3", check);
+    CHECK((check == memory));
+    std::vector<u8> first_memory = RandomPages(400, 5);
+    Restore(root.path, "slot-1", check);
+    CHECK((check == first_memory));
+    ForgetMemoryStores();
+}
+
+TEST_CASE("Save state store: a cut save keeps the old slot and the store",
+          "[common][savestate]") {
+    const TestTempFolder root{"store-cut"};
+    const std::vector<u8> old_memory = RandomPages(200, 7);
+    Save(root.path, "slot-1", old_memory);
+    // The files of the save: one for each thread that wrote pages.
+    const auto saved_packs = Packs(root.path);
+    REQUIRE(!saved_packs.empty());
+
+    // A save that writes its pages and then stops: no commit, as when the commit fails.
+    const std::vector<u8> new_memory = RandomPages(200, 8);
+    {
+        PendingImage pending;
+        MemoryImageStats stats;
+        std::string error;
+        const std::vector<MemoryRange> ranges{{0, new_memory.size()}};
+        REQUIRE(WriteMemoryImage(root.path, new_memory.data(), ranges, pending, stats, error));
+        CHECK(stats.new_pages == 150);
+    }
+    // A save that a crash cuts: a pack file of pages that the frame table does not name, a
+    // torn tail on the pack that it names, and a frame table that was not put in place.
+    REQUIRE(Packs(root.path) == saved_packs);
+    {
+        std::ofstream torn{saved_packs.front(), std::ios::binary | std::ios::app};
+        torn << "a torn tail of a frame that a crash cut";
+        std::ofstream lost{root.path / "#store" / "pack-00000099.bin", std::ios::binary};
+        lost << "pages of a save that never got to its frame table";
+        std::ofstream half{root.path / "#store" / "frames.bin.tmp", std::ios::binary};
+        half << "LXMF";
+    }
+    ForgetMemoryStores();
+
+    // The old slot loads, a cleanup takes out the file that no frame names, and the next save
+    // works.
+    std::vector<u8> check(old_memory.size(), 0x11);
+    const MemoryImageStats load = Restore(root.path, "slot-1", check);
+    CHECK(load.fetched_pages == 150);
+    CHECK((check == old_memory));
+    CHECK(!std::filesystem::exists(root.path / "#store" / "frames.bin.tmp"));
+    REQUIRE(CleanUpMemoryStoreNow(root.path));
+    CHECK(Packs(root.path) == saved_packs);
+    const MemoryImageStats again = Save(root.path, "slot-2", new_memory);
+    CHECK(again.new_pages == 150);
+    Restore(root.path, "slot-2", check);
+    CHECK((check == new_memory));
+    ForgetMemoryStores();
+}
+
+TEST_CASE("Save state store: a failed pack write is tried again", "[common][savestate]") {
+    const TestTempFolder root{"store-write-retry"};
+    const std::vector<u8> memory = RandomPages(200, 12);
+    // The first try to write a buffer fails, the next ones write.
+    std::atomic<u32> tries{0};
+    {
+        const PackWriteFailures failures{
+            [&tries]() -> u32 { return tries.fetch_add(1) == 0 ? 1450 : 0; }};
+        Save(root.path, "slot-1", memory);
+    }
+    CHECK(tries.load() >= 2);
+    std::vector<u8> check(memory.size(), 0x22);
+    Restore(root.path, "slot-1", check);
+    CHECK((check == memory));
+    ForgetMemoryStores();
+}
+
+TEST_CASE("Save state store: a pack write that fails every try keeps the old slot",
+          "[common][savestate]") {
+    const TestTempFolder root{"store-write-fails"};
+    const std::vector<u8> old_memory = RandomPages(200, 13);
+    Save(root.path, "slot-1", old_memory);
+
+    // Every try fails: the first try and its 3 retries, then the save fails with the pack
+    // file and the code in its error.
+    const std::vector<u8> new_memory = RandomPages(200, 14);
+    std::atomic<u32> tries{0};
+    {
+        const PackWriteFailures failures{[&tries]() -> u32 {
+            tries.fetch_add(1);
+            return 1453;
+        }};
+        PendingImage pending;
+        MemoryImageStats stats;
+        std::string error;
+        const std::vector<MemoryRange> ranges{{0, new_memory.size()}};
+        CHECK(!WriteMemoryImage(root.path, new_memory.data(), ranges, pending, stats, error));
+        CHECK(error.find("pack-") != std::string::npos);
+        CHECK(error.find("error 1453 in 4 tries") != std::string::npos);
+    }
+    CHECK(tries.load() >= 4);
+    ForgetMemoryStores();
+
+    std::vector<u8> check(old_memory.size(), 0x33);
+    Restore(root.path, "slot-1", check);
+    CHECK((check == old_memory));
+    ForgetMemoryStores();
+}
+
+TEST_CASE("Save state store: a cleanup keeps every used page and takes out the others",
+          "[common][savestate]") {
+    const TestTempFolder root{"store-cleanup"};
+    const std::vector<u8> a = RandomPages(256, 1);
+    std::vector<u8> b = RandomPages(256, 2);
+    Save(root.path, "slot-1", a);
+    Save(root.path, "slot-2", b);
+    // slot-2 gets content that shares 32 pages with its old content. Most of the old content
+    // of slot-2 is used by no slot then.
+    std::vector<u8> c = RandomPages(256, 3);
+    std::memcpy(c.data(), b.data(), 32 * Page);
+    Save(root.path, "slot-2", c);
+    const u64 before = StoreBytes(root.path);
+    REQUIRE(CleanUpMemoryStoreNow(root.path));
+    const u64 after = StoreBytes(root.path);
+    CHECK(after < before);
+    // A store of the content of a and c, with less than one pack of pages that no slot uses.
+    CHECK(after < before - 100 * Page);
+
+    // The slots give their memory back after the cleanup, also when the store reads its files
+    // again.
+    ForgetMemoryStores();
+    std::vector<u8> check(a.size(), 0x22);
+    Restore(root.path, "slot-1", check);
+    CHECK((check == a));
+    Restore(root.path, "slot-2", check);
+    CHECK((check == c));
+
+    // A deleted slot: its pages go, the other slot stays whole.
+    std::filesystem::remove_all(root.path / "slot-1");
+    const u64 with_both = StoreBytes(root.path);
+    REQUIRE(CleanUpMemoryStoreNow(root.path));
+    CHECK(StoreBytes(root.path) < with_both - 150 * Page);
+    ForgetMemoryStores();
+    std::fill(check.begin(), check.end(), u8{0x33});
+    Restore(root.path, "slot-2", check);
+    CHECK((check == c));
+    // A save after the cleanup finds the pages that slot-2 still uses.
+    CHECK(Save(root.path, "slot-3", c).new_pages == 0);
+    ForgetMemoryStores();
+}
+
+TEST_CASE("Save state store: a frame table that cannot be read takes no file away",
+          "[common][savestate]") {
+    const TestTempFolder root{"store-unreadable"};
+    const std::vector<u8> memory = RandomPages(64, 21);
+    Save(root.path, "slot-1", memory);
+    ForgetMemoryStores();
+    const auto frames = root.path / "#store" / "frames.bin";
+    std::filesystem::permissions(frames, std::filesystem::perms::none);
+    if (std::ifstream{frames}.good()) {
+        std::filesystem::permissions(frames, std::filesystem::perms::owner_all);
+        SKIP("the test runs as a user that reads every file");
+    }
+    std::vector<u8> check(memory.size(), 0x77);
+    MemoryImageStats stats;
+    std::string error;
+    CHECK(!RestoreMemoryImage(TableOf(root.path, "slot-1"), check.data(), check.size(), stats,
+                              error));
+    CHECK(!CleanUpMemoryStoreNow(root.path));
+    CHECK(Packs(root.path).size() == 1);
+    std::filesystem::permissions(frames, std::filesystem::perms::owner_all);
+    ForgetMemoryStores();
+    Restore(root.path, "slot-1", check);
+    CHECK((check == memory));
+
+    // With no frame table, the slot table names frames that the store lacks: a cleanup takes
+    // nothing out.
+    ForgetMemoryStores();
+    const auto kept = root.path / "frames.bin.kept";
+    std::filesystem::rename(frames, kept);
+    CHECK(!CleanUpMemoryStoreNow(root.path));
+    CHECK(Packs(root.path).size() == 1);
+    ForgetMemoryStores();
+    std::filesystem::rename(kept, frames);
+    Restore(root.path, "slot-1", check);
+    CHECK((check == memory));
+    ForgetMemoryStores();
+}
+
+TEST_CASE("Save state store: missing stores and invalid slot tables", "[common][savestate]") {
+    const TestTempFolder root{"store-invalid-table"};
+    const auto table = TableOf(root.path, "slot-1");
+    CHECK_FALSE(MemoryStoreLock{table}.Usable());
+
+    std::vector<u8> memory = RandomPages(64, 22);
+    Save(root.path, "slot-1", memory);
+    CHECK(MemoryStoreLock{table}.Usable());
+
+    // A damaged slot table may still refer to pages in the store.
+    const auto invalid = TableOf(root.path, "slot-2");
+    std::filesystem::create_directories(invalid.parent_path());
+    std::ofstream{invalid, std::ios::binary} << "unknown format";
+    MemoryImageStats stats;
+    std::string error;
+    CHECK_FALSE(RestoreMemoryImage(invalid, memory.data(), memory.size(), stats, error));
+    CHECK(error.find("not a slot table of this build") != std::string::npos);
+    CHECK_FALSE(CleanUpMemoryStoreNow(root.path));
+
+    std::ofstream{invalid, std::ios::binary} << "LX";
+    CHECK_FALSE(CleanUpMemoryStoreNow(root.path));
+    ForgetMemoryStores();
+}
+
+TEST_CASE("Save state store: a lock file that cannot be opened fails a load at once",
+          "[common][savestate]") {
+    const TestTempFolder root{"store-no-lock"};
+    const std::vector<u8> memory = RandomPages(64, 31);
+    Save(root.path, "slot-1", memory);
+    ForgetMemoryStores();
+    // A folder where the lock file goes: it cannot be opened as a file.
+    std::filesystem::remove(root.path / "#store" / "lock");
+    std::filesystem::create_directories(root.path / "#store" / "lock");
+    std::vector<u8> check(memory.size());
+    MemoryImageStats stats;
+    std::string error;
+    {
+        const MemoryStoreLock lock{TableOf(root.path, "slot-1")};
+        CHECK(!lock.Usable());
+        CHECK(!RestoreMemoryImage(TableOf(root.path, "slot-1"), check.data(), check.size(),
+                                  stats, error));
+    }
+    std::filesystem::remove(root.path / "#store" / "lock");
+    Restore(root.path, "slot-1", check);
+    CHECK((check == memory));
+    ForgetMemoryStores();
+}
+
+// A save whose memory changes while its pass runs (its kernel image runs beside the pass and
+// takes light locks in the slab heaps): the save copies those blocks first (BlockSnapshot),
+// and the pass reads them from the copy. Here a thread changes block 1 after the snapshot, all
+// the time, and each save gives back block 1 as the snapshot has it.
+TEST_CASE("Save state store: a pass reads the blocks of a snapshot from it",
+          "[common][savestate]") {
+    constexpr size_t Pages = 256; // 4 blocks of 64 pages
+    std::vector<u8> memory = RandomPages(Pages, 41);
+    const std::vector<MemoryRange> ranges{{0, Pages * Page}};
+    // Pages 70 to 80: all in block 1.
+    const std::vector<MemoryRange> unstable{{70 * Page, 10 * Page}};
+    const BlockSnapshot snapshot{memory.data(), ranges, unstable};
+    REQUIRE(snapshot.Blocks() == 1);
+    const std::vector<u8> expected = memory;
+    std::atomic<bool> stop{false};
+    std::thread writer{[&] {
+        u64 count = 0;
+        while (!stop.load(std::memory_order_relaxed)) {
+            ++count;
+            for (size_t page = 64; page < 128; ++page) {
+                std::atomic_ref<u64>{*reinterpret_cast<u64*>(&memory[page * Page])}.store(
+                    count, std::memory_order_relaxed);
+            }
+        }
+    }};
+    const TestTempFolder root{"store-snapshot"};
+    std::vector<MemoryImageStats> saves;
+    for (int save = 0; save < 10; ++save) {
+        const std::string slot = fmt::format("slot-{}", save);
+        std::filesystem::create_directories(root.path / slot);
+        MemoryImageStats stats;
+        std::string error;
+        PendingImage pending;
+        const bool ok =
+            WriteMemoryImage(root.path, memory.data(), ranges, pending, stats, error, &snapshot) &&
+            CommitMemoryImage(pending, TableOf(root.path, slot), stats, error);
+        pending.Settle();
+        saves.push_back(stats);
+        if (!ok) {
+            break;
+        }
+    }
+    stop.store(true);
+    writer.join();
+    REQUIRE(saves.size() == 10);
+    for (size_t save = 0; save < saves.size(); ++save) {
+        INFO(save);
+        CHECK(saves[save].snapshot_blocks == 1);
+        std::vector<u8> other(memory.size(), 0xee);
+        MemoryImageStats stats;
+        std::string error;
+        const bool restored = RestoreMemoryImage(TableOf(root.path, fmt::format("slot-{}", save)),
+                                                 other.data(), other.size(), stats, error);
+        INFO(error);
+        REQUIRE(restored);
+        CHECK(other == expected);
+    }
+    ForgetMemoryStores();
+}
+
+TEST_CASE("Save state store: a damaged page is found and not written", "[common][savestate]") {
+    const TestTempFolder root{"store-damage"};
+    std::vector<u8> memory = RandomPages(64, 4);
+    Save(root.path, "slot-1", memory);
+    const auto packs = Packs(root.path);
+    REQUIRE(packs.size() == 1);
+    {
+        std::fstream pack{packs.front(), std::ios::binary | std::ios::in | std::ios::out};
+        // Past the frame header, inside the first page, which is random data and stored raw.
+        pack.seekp(100);
+        pack.put('\x55');
+    }
+    ForgetMemoryStores();
+    memory[5] ^= 0xff;
+    const u8 changed = memory[5];
+    MemoryImageStats stats;
+    std::string error;
+    CHECK(!RestoreMemoryImage(TableOf(root.path, "slot-1"), memory.data(), memory.size(), stats,
+                              error));
+    CHECK(memory[5] == changed);
+    ForgetMemoryStores();
+}
+
+#ifdef __linux__
+TEST_CASE("Save state store: two processes share a store", "[common][savestate]") {
+    // This process has the store in RAM. Another process saves to it meanwhile: this one must
+    // see the other's frames, so that its own save neither drops them nor writes over them.
+    const TestTempFolder root{"store-processes"};
+    const std::vector<u8> mine = RandomPages(128, 11);
+    const std::vector<u8> theirs = RandomPages(128, 12);
+    Save(root.path, "slot-1", mine);
+    // No host thread of the store runs at the fork.
+    ForgetMemoryStores();
+    std::vector<u8> check(mine.size(), 0x66);
+    Restore(root.path, "slot-1", check);
+    const pid_t child = fork();
+    REQUIRE(child >= 0);
+    if (child == 0) {
+        std::filesystem::create_directories(root.path / "slot-2");
+        MemoryImageStats stats;
+        std::string error;
+        PendingImage pending;
+        const std::vector<MemoryRange> ranges{{0, theirs.size()}};
+        const bool ok =
+            WriteMemoryImage(root.path, theirs.data(), ranges, pending, stats, error) &&
+            CommitMemoryImage(pending, root.path / "slot-2" / "memory.bin", stats, error);
+        pending.Settle();
+        std::_Exit(ok ? 0 : 1);
+    }
+    int status = 0;
+    REQUIRE(waitpid(child, &status, 0) == child);
+    REQUIRE(WIFEXITED(status));
+    REQUIRE(WEXITSTATUS(status) == 0);
+    std::vector<u8> third = RandomPages(128, 13);
+    std::memcpy(third.data(), theirs.data(), 16 * Page);
+    const MemoryImageStats save = Save(root.path, "slot-3", third);
+    CHECK(save.shared_pages == 12);
+    Restore(root.path, "slot-2", check);
+    CHECK((check == theirs));
+    Restore(root.path, "slot-1", check);
+    CHECK((check == mine));
+    Restore(root.path, "slot-3", check);
+    CHECK((check == third));
+    ForgetMemoryStores();
+}
+#endif
+
+#ifdef __linux__
+TEST_CASE("Save state store: a load keeps few files open", "[common][savestate]") {
+    // Six saves, each with a file for each of its threads, and a slot whose blocks come from
+    // all of them. Its load runs with a limit of 4 open files for each thread and a few more:
+    // each thread reads blocks of many of those files.
+    const TestTempFolder root{"store-open-files"};
+    constexpr size_t Blocks = 96;
+    std::vector<std::vector<u8>> saves;
+    u32 threads = 0;
+    for (u64 seed = 0; seed < 6; ++seed) {
+        saves.push_back(RandomPages(Blocks * 64, 40 + seed));
+        threads = Save(root.path, fmt::format("slot-{}", seed), saves.back()).times.threads;
+    }
+    std::vector<u8> mixed(Blocks * 64 * Page);
+    for (size_t block = 0; block < Blocks; ++block) {
+        const size_t at = block * 64 * Page;
+        std::memcpy(&mixed[at], &saves[block % 6][at], 64 * Page);
+    }
+    CHECK(Save(root.path, "slot-mixed", mixed).new_pages == 0);
+    std::vector<u8> check(mixed.size(), 0x11);
+    rlimit before{};
+    REQUIRE(getrlimit(RLIMIT_NOFILE, &before) == 0);
+    size_t open_now = 0;
+    for ([[maybe_unused]] const auto& fd : std::filesystem::directory_iterator{"/proc/self/fd"}) {
+        ++open_now;
+    }
+    rlimit low = before;
+    low.rlim_cur = open_now + 4 * threads + 16;
+    REQUIRE(setrlimit(RLIMIT_NOFILE, &low) == 0);
+    MemoryImageStats stats;
+    std::string error;
+    const bool restored = RestoreMemoryImage(TableOf(root.path, "slot-mixed"), check.data(),
+                                             check.size(), stats, error);
+    REQUIRE(setrlimit(RLIMIT_NOFILE, &before) == 0);
+    CHECK(restored);
+    CHECK((check == mixed));
+    ForgetMemoryStores();
+}
+#endif
+
+TEST_CASE("Save state store: each thread writes its buffer more than once",
+          "[common][savestate]") {
+    // A thread writes its frames to the store when its buffer of 4 MiB is full, which holds
+    // 21 frames of 48 random pages. 24 such blocks for each thread fill more than all the
+    // buffers, so at least one thread writes its buffer before the pass ends. An image of zero
+    // pages first gives the thread count.
+    const TestTempFolder root{"store-buffers"};
+    u32 threads = 0;
+    {
+        const std::vector<u8> zeros(64 * 64 * Page);
+        threads = Save(root.path, "probe", zeros).times.threads;
+    }
+    REQUIRE(threads >= 1);
+    const std::vector<u8> memory = RandomPages(24 * 64 * size_t{threads}, 9);
+    const MemoryImageStats save = Save(root.path, "slot-1", memory);
+    CHECK(save.times.file_writes > save.times.threads);
+    std::vector<u8> check(memory.size(), 0x44);
+    Restore(root.path, "slot-1", check);
+    CHECK((check == memory));
+    ForgetMemoryStores();
+}
+
+} // namespace Common::SaveState
