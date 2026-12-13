@@ -176,6 +176,22 @@ public:
         return !(*this == rhs);
     }
 
+    /// Save states: the ends of the block list. The list
+    /// itself is slab memory, which a memory restore puts back. With AttachHostState a group
+    /// takes the list that it had at the save, or (with an empty state) gives up its list with
+    /// no change to the list.
+    struct HostState {
+        KBlockInfo* first_block{};
+        KBlockInfo* last_block{};
+    };
+    [[nodiscard]] HostState CopyHostState() const {
+        return {m_first_block, m_last_block};
+    }
+    void AttachHostState(const HostState& state) {
+        m_first_block = state.first_block;
+        m_last_block = state.last_block;
+    }
+
 private:
     KBlockInfo* m_first_block{};
     KBlockInfo* m_last_block{};

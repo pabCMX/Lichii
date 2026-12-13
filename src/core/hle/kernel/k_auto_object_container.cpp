@@ -20,6 +20,15 @@ void KAutoObjectWithListContainer::Unregister(KAutoObjectWithList* obj) {
     m_object_list.erase(*obj);
 }
 
+void KAutoObjectWithListContainer::ForEachObject(
+    const std::function<void(KAutoObjectWithList&)>& func) {
+    KScopedSpinLock lk(m_lock);
+
+    for (auto& obj : m_object_list) {
+        func(obj);
+    }
+}
+
 size_t KAutoObjectWithListContainer::GetOwnedCount(KProcess* owner) {
     // KScopedInterruptDisable di;
     KScopedSpinLock lk(m_lock);

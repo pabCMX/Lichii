@@ -64,6 +64,26 @@ public:
         m_lock.unlock();
     }
 
+    /// Takes one given node out of the free list. A save state load uses it to put an object
+    /// back into its slot. False when the node is not free.
+    bool TakeFree(void* obj) {
+        m_lock.lock();
+        Node* const wanted = static_cast<Node*>(obj);
+        bool found = false;
+        if (m_head == wanted) {
+            m_head = wanted->next;
+            found = true;
+        }
+        for (Node* node = m_head; !found && node != nullptr; node = node->next) {
+            if (node->next == wanted) {
+                node->next = wanted->next;
+                found = true;
+            }
+        }
+        m_lock.unlock();
+        return found;
+    }
+
 private:
     std::atomic<Node*> m_head{};
     std::mutex m_lock;
@@ -165,6 +185,25 @@ public:
         return m_start;
     }
 
+    /// Where the heap's memory starts and ends. For a heap in the slab region the loader of a
+    /// save state of another boot puts this machine's own values back: the file's start is
+    /// also the address of the object at the first slot, and that object can go to another
+    /// slot here.
+    /// The peak is with them: it starts as the heap's start.
+    struct Bounds {
+        uintptr_t start;
+        uintptr_t end;
+        uintptr_t peak;
+    };
+    Bounds GetBounds() const {
+        return {m_start, m_end, m_peak};
+    }
+    void SetBoundsAfterLoad(const Bounds& bounds) {
+        m_start = bounds.start;
+        m_end = bounds.end;
+        m_peak = bounds.peak;
+    }
+
     size_t GetNumRemaining() const {
         // Only calculate the number of remaining objects under debug configuration.
         return 0;
@@ -203,6 +242,16 @@ public:
 
     void Free(T* obj) {
         BaseHeap::Free(obj);
+    }
+
+    /// See KSlabHeapImpl::TakeFree. The caller puts the object's bytes into the slot.
+    bool TakeFree(T* obj) {
+        return BaseHeap::TakeFree(obj);
+    }
+
+    /// The first free slot. Each free slot starts with the address of the next one.
+    const void* GetFreeHead() const {
+        return BaseHeap::GetHead();
     }
 
     size_t GetObjectIndex(const T* obj) const {

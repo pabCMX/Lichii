@@ -21,7 +21,12 @@
 #include "core/hle/kernel/k_system_resource.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/k_thread_local_page.h"
+#include "core/hle/kernel/k_thread_queue.h"
 #include "core/memory.h"
+
+namespace Core::SaveState {
+class HostCapture;
+}
 
 namespace Kernel {
 
@@ -179,6 +184,26 @@ public:
                       KResourceLimit* res_limit, KMemoryManager::Pool pool,
                       KProcessAddress aslr_space_start, u64 switch2_program_id = 0);
     void Exit(KernelCore& kernel);
+
+    /// The process's own system resource, when it has one: the pages that hold its memory
+    /// blocks (the kernel's record of its memory map) are host memory.
+    void CaptureHostState(Core::SaveState::HostCapture& capture);
+    /// False when the process has its own system resource and the bit map of free pages of
+    /// that resource has levels that do not agree (KPageBitmap::IsConsistent).
+    bool HasConsistentPageBitmap() const;
+    /// The members that belong to the host process (see KThread::ForEachHostMember): the CPU
+    /// cores, the memory access object, the host page table and two more.
+    template <typename F>
+    void ForEachHostMember(F&& each) {
+        each(std::addressof(m_arm_interfaces), sizeof(m_arm_interfaces));
+        each(std::addressof(m_debug_page_refcounts), sizeof(m_debug_page_refcounts));
+        each(std::addressof(m_exclusive_monitor), sizeof(m_exclusive_monitor));
+        each(std::addressof(m_memory), sizeof(m_memory));
+#ifdef HAS_NCE
+        each(std::addressof(m_post_handlers), sizeof(m_post_handlers));
+#endif
+        m_page_table.GetBasePageTable().ForEachHostMember(each);
+    }
 
     const char* GetName() const {
         return m_name.data();
@@ -545,6 +570,15 @@ public:
 
     Result WaitAddressArbiter(uintptr_t address, Svc::ArbitrationType arb_type, s64 value, s64 timeout) {
         R_RETURN(m_address_arbiter.WaitForAddress(address, arb_type, value, timeout));
+    }
+
+    /// The queue objects of the two kinds of wait that belong to the process. For a save state
+    /// that gives a thread a new host stack.
+    [[nodiscard]] std::unique_ptr<KThreadQueue> MakeAddressArbiterWaitQueue(KernelCore& kernel) {
+        return m_address_arbiter.MakeWaitQueue(kernel);
+    }
+    [[nodiscard]] std::unique_ptr<KThreadQueue> MakeConditionVariableWaitQueue(KernelCore& kernel) {
+        return m_cond_var.MakeWaitQueue(kernel);
     }
 
     Result GetThreadList(KernelCore& kernel, s32* out_num_threads, KProcessAddress out_thread_ids, s32 max_out_count);

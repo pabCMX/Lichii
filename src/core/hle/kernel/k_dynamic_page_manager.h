@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <utility>
 #include <vector>
 
 #include "common/alignment.h"
@@ -13,6 +14,10 @@
 #include "core/hle/kernel/k_typed_address.h"
 #include "core/hle/kernel/memory_types.h"
 #include "core/hle/kernel/svc_results.h"
+
+namespace Core::SaveState {
+class HostCapture;
+}
 
 namespace Kernel {
 
@@ -153,6 +158,31 @@ public:
 
         // Decrement our used count.
         --m_used;
+    }
+
+    /// The part of the backing memory that holds the bit map of free pages, as Initialize
+    /// places it: its offset and its size in bytes.
+    std::pair<size_t, size_t> ManagementRange() const {
+        const size_t size = m_backing_memory.size();
+        const size_t managed_size = m_address + size - m_aligned_address;
+        const size_t overhead_size = Common::AlignUp(
+            KPageBitmap::CalculateManagementOverheadSize(managed_size / sizeof(PageBuffer)),
+            sizeof(PageBuffer));
+        return {size - overhead_size, overhead_size};
+    }
+
+    /// KPageBitmap::IsConsistent for the bit map of free pages.
+    bool HasConsistentBitmap() const {
+        return m_page_bitmap.IsConsistent();
+    }
+
+    /// Gives the host-side state of this object to a save state
+    /// (core/savestate/kernel_capture.cpp).
+    void CaptureHostState(Core::SaveState::HostCapture& capture);
+    /// The member that belongs to the host process (see KThread::ForEachHostMember).
+    template <typename F>
+    void ForEachHostMember(F&& each) {
+        each(std::addressof(m_backing_memory), sizeof(m_backing_memory));
     }
 
 private:

@@ -267,6 +267,17 @@ void KConditionVariable::Signal(u64 cv_key, s32 count) {
     }
 }
 
+std::unique_ptr<KThreadQueue> KConditionVariable::MakeLockWaitQueue(KernelCore& kernel) {
+    return std::make_unique<ThreadQueueImplForKConditionVariableWaitForAddress>(kernel);
+}
+
+std::unique_ptr<KThreadQueue> KConditionVariable::MakeWaitQueue(KernelCore& kernel) {
+    auto queue = std::make_unique<ThreadQueueImplForKConditionVariableWaitConditionVariable>(
+        kernel, std::addressof(m_tree));
+    queue->SetHardwareTimer(std::addressof(kernel.HardwareTimer()));
+    return queue;
+}
+
 Result KConditionVariable::Wait(KProcessAddress addr, u64 key, u32 value, s64 timeout) {
     // Prepare to wait.
     KThread* cur_thread = GetCurrentThreadPointer(m_system.Kernel());

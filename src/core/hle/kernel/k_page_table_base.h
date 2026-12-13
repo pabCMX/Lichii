@@ -305,6 +305,15 @@ public:
     }
 
 public:
+    /// The members that belong to the host process (see KThread::ForEachHostMember): the host
+    /// page table, and two pointers into this boot's memory layout.
+    template <typename F>
+    void ForEachHostMember(F&& each) {
+        each(std::addressof(m_impl), sizeof(m_impl));
+        each(std::addressof(m_cached_physical_linear_region),
+             sizeof(m_cached_physical_linear_region));
+        each(std::addressof(m_cached_physical_heap_region), sizeof(m_cached_physical_heap_region));
+    }
     [[nodiscard]] Core::Memory::Memory& GetMemory() noexcept { return *m_memory; }
     [[nodiscard]] Core::Memory::Memory const& GetMemory() const noexcept { return *m_memory; }
     [[nodiscard]] Common::PageTable& GetImpl() noexcept { return m_impl; }

@@ -315,6 +315,12 @@ Result KAddressArbiter::WaitIfLessThan(uint64_t addr, s32 value, bool decrement,
     return cur_thread->GetWaitResult();
 }
 
+std::unique_ptr<KThreadQueue> KAddressArbiter::MakeWaitQueue(KernelCore& kernel) {
+    auto queue = std::make_unique<ThreadQueueImplForKAddressArbiter>(kernel, std::addressof(m_tree));
+    queue->SetHardwareTimer(std::addressof(kernel.HardwareTimer()));
+    return queue;
+}
+
 Result KAddressArbiter::WaitIfEqual(uint64_t addr, s64 value, s64 timeout, bool is_64_bit) {
     // Prepare to wait.
     KThread* cur_thread = GetCurrentThreadPointer(system.Kernel());
