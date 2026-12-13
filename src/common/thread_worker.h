@@ -122,6 +122,11 @@ public:
         return true;
     }
 
+    /// True when no queued work is left and none runs.
+    [[nodiscard]] bool IsIdle() const {
+        return work_done.load() >= work_scheduled.load();
+    }
+
     void WaitForRequests(std::stop_token stop_token = {}) {
         std::stop_callback callback(stop_token, [this] {
             for (auto& thread : threads) {

@@ -111,6 +111,19 @@ add_library(
     recommended_settings.h
     ring_buffer.h
     ${CMAKE_CURRENT_BINARY_DIR}/scm_rev.cpp
+    savestate/map_diff.cpp
+    savestate/map_diff.h
+    savestate/memory_image.cpp
+    savestate/memory_image.h
+    savestate/memory_image_first.inc
+    savestate/parallel.h
+    savestate/plain_pack.h
+    savestate/pointer_table.h
+    savestate/progress.h
+    savestate/serializer.h
+    savestate/state_file.cpp
+    savestate/state_file.h
+    savestate/store_prefill.h
     scm_rev.h
     scope_exit.h
     sdl_audio_mutex.cpp

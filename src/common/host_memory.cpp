@@ -55,6 +55,9 @@
 #endif // ^^^ POSIX ^^^
 
 #include <algorithm>
+#include <array>
+#include <bit>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
@@ -242,7 +245,8 @@ public:
         TrackPlaceholder(virtual_offset, host_offset, length);
 
         if (!MapView(virtual_offset, host_offset, length)) {
-            LOG_CRITICAL(HW_Memory, "Failed to map placeholder, error {}", GetLastError());
+            LOG_CRITICAL(HW_Memory, "Failed to map placeholder at {:#x}, {:#x} bytes, error {}",
+                         virtual_offset, length, GetLastError());
         }
     }
 
@@ -493,7 +497,8 @@ private:
     void Split(size_t virtual_offset, size_t length) {
         if (!VirtualFreeEx(process, reinterpret_cast<LPVOID>(virtual_base + virtual_offset), length,
                            MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
-            LOG_CRITICAL(HW_Memory, "Failed to split placeholder");
+            LOG_CRITICAL(HW_Memory, "Failed to split placeholder at {:#x}, {:#x} bytes, error {}",
+                         virtual_offset, length, GetLastError());
         }
     }
 
@@ -1344,6 +1349,86 @@ std::pair<size_t, size_t> HostMemory::TrimZeroPages(std::stop_token stop) const 
 #else
     return {0, 0};
 #endif
+}
+
+std::optional<u64> PagesInWorkingSet(const u8* address, size_t pages) {
+    pages = (std::min<size_t>)(pages, 64);
+    if (pages == 0 || address == nullptr) {
+        return std::nullopt;
+    }
+    u64 bits = 0;
+#ifdef _WIN32
+    std::array<PSAPI_WORKING_SET_EX_INFORMATION, 64> entries{};
+    for (size_t i = 0; i < pages; ++i) {
+        entries[i].VirtualAddress = const_cast<u8*>(address + i * PageAlignment);
+    }
+    if (!K32QueryWorkingSetEx(GetCurrentProcess(), entries.data(),
+                              static_cast<DWORD>(pages * sizeof(entries[0])))) {
+        return std::nullopt;
+    }
+    for (size_t i = 0; i < pages; ++i) {
+        bits |= entries[i].VirtualAttributes.Valid ? u64{1} << i : 0;
+    }
+#elif defined(__linux__)
+    // One byte for each host page: only a host of 4 KiB pages has one for each page here.
+    std::array<unsigned char, 64> resident{};
+    if (sysconf(_SC_PAGESIZE) != static_cast<long>(PageAlignment) ||
+        mincore(const_cast<u8*>(address), pages * PageAlignment, resident.data()) != 0) {
+        return std::nullopt;
+    }
+    for (size_t i = 0; i < pages; ++i) {
+        bits |= u64{resident[i] & 1u} << i;
+    }
+#else
+    return std::nullopt;
+#endif
+    return bits;
+}
+
+u64 LeaveWorkingSet(const u8* address, u64 pages) {
+    u64 asked = 0;
+#ifdef _WIN32
+    while (pages != 0) {
+        const int first = std::countr_zero(pages);
+        const int count = std::countr_one(pages >> first);
+        u8* const begin = const_cast<u8*>(address + u64(first) * PageAlignment);
+        // A page that is not locked leaves the working set, and the call says so. A run that
+        // spans two views is refused as a whole: then page by page.
+        if (!VirtualUnlock(begin, u64(count) * PageAlignment) &&
+            GetLastError() != ERROR_NOT_LOCKED) {
+            for (int k = 0; k < count; ++k) {
+                VirtualUnlock(begin + u64(k) * PageAlignment, PageAlignment);
+            }
+        }
+        asked += static_cast<u64>(count);
+        pages &= first + count >= 64 ? 0 : ~u64{0} << (first + count);
+    }
+#else
+    static_cast<void>(address);
+    static_cast<void>(pages);
+#endif
+    return asked;
+}
+
+std::vector<HostMemory::MappedView> HostMemory::MappedViews(size_t virtual_offset,
+                                                            size_t length) const {
+    std::vector<MappedView> views;
+#ifdef _WIN32
+    if (!impl || virtual_offset >= virtual_size || length == 0) {
+        return views;
+    }
+    length = (std::min)(length, virtual_size - virtual_offset);
+    std::vector<Impl::BackingRun> runs;
+    impl->FindBackingRuns(virtual_offset + virtual_base_offset, length, runs);
+    views.reserve(runs.size());
+    for (const auto& run : runs) {
+        views.push_back({run.virtual_offset - virtual_base_offset, run.length});
+    }
+#else
+    static_cast<void>(virtual_offset);
+    static_cast<void>(length);
+#endif
+    return views;
 }
 
 void HostMemory::ClearBackingRegion(size_t physical_offset, size_t length, u32 fill_value) {
