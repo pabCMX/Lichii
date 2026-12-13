@@ -18,9 +18,7 @@
 #include "common/assert.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
-#ifdef HAS_NCE
 #include "common/settings.h"
-#endif
 #include "common/thread.h"
 #include "common/thread_worker.h"
 #include "core/arm/arm_interface.h"
@@ -95,6 +93,10 @@ struct KernelCore::Impl {
     }
 
     Result Initialize(KernelCore& kernel) {
+        // A copy for the whole run: the setting can change while a game runs.
+        layout_seed = Settings::values.rng_seed_enabled.GetValue()
+                          ? Settings::values.rng_seed.GetValue()
+                          : DefaultLayoutSeed;
         hardware_timer.emplace(kernel);
         hardware_timer->Initialize();
 
@@ -995,6 +997,9 @@ struct KernelCore::Impl {
     std::array<std::optional<Kernel::KScheduler>, Core::Hardware::NUM_CPU_CORES> schedulers{};
 
     bool is_multicore{};
+    /// The layout seed with the RNG seed setting off: any value, the same in every boot.
+    static constexpr u32 DefaultLayoutSeed = 0x4C494348;
+    u32 layout_seed{DefaultLayoutSeed};
     std::atomic_bool is_shutting_down{};
     bool shutdown_pending{};
     u32 single_core_thread_id{};
@@ -1387,6 +1392,10 @@ KThread* KernelCore::GetCurrentEmuThread() const {
 
 KThread* KernelCore::GetCurrentEmuThreadIfSet() const noexcept {
     return Impl::tls_data.current_thread;
+}
+
+u32 KernelCore::LayoutSeed() const {
+    return impl->layout_seed;
 }
 
 void KernelCore::SetCurrentEmuThread(KThread* thread) {
