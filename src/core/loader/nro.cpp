@@ -365,9 +365,8 @@ static bool LoadNroImpl(Core::System& system, Kernel::KProcess& process,
     constexpr u64 fastmem_base = 0;
 #endif
 
-    // TODO: this is bad form of ASLR, it sucks
-    std::uintptr_t aslr_offset = ((::Settings::values.rng_seed_enabled.GetValue()
-        ? ::Settings::values.rng_seed.GetValue() : Common::Random::Random64(0)) << 12) & 0xfff000;
+    // The same place in every boot (KernelCore::LayoutSeed).
+    std::uintptr_t aslr_offset = (std::uintptr_t{system.Kernel().LayoutSeed()} << 12) & 0xfff000;
 
     // Setup the process code layout
     if (process

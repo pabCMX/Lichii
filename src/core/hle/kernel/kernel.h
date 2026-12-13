@@ -280,6 +280,13 @@ public:
 
     bool IsShuttingDown() const;
 
+    /// What the places of a process's code, regions and maps follow from (KPageTableBase, the
+    /// loaders): the seed of the RNG seed setting as it was when this kernel started, or one
+    /// fixed value when the setting was off. So a game has the same address layout in every
+    /// boot, and a save state of one boot fits a later one. The random numbers that a game
+    /// gets (its entropy, the csrng service) do not follow from it.
+    [[nodiscard]] u32 LayoutSeed() const;
+
     /// Workaround for single-core mode when preempting threads while idle.
     bool IsPhantomModeForSingleCore() const;
     void SetIsPhantomModeForSingleCore(bool value);

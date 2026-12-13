@@ -3,6 +3,8 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <random>
+
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/common_funcs.h"
@@ -213,9 +215,18 @@ void InitializeSlabHeaps(Core::System& system, KMemoryLayout& memory_layout) {
         slab_types[i] = static_cast<KSlabType>(i);
     }
 
+    // N shuffles the slab types and puts gaps of random sizes between the slabs. Here the
+    // numbers are the same in every boot, so each slab is at one place in every boot of a
+    // build. A save state for a later boot needs that: the kernel's own objects are then at
+    // the places where the state has them.
+    std::mt19937_64 layout_random{0x736c61626c61796f};
+    const auto random_range = [&layout_random](u64 min, u64 max) {
+        return min + layout_random() % (max - min + 1);
+    };
+
     // N shuffles the slab type array with the following simple algorithm.
     for (size_t i = 0; i < slab_types.size(); i++) {
-        const size_t rnd = KSystemControl::GenerateRandomRange(0, slab_types.size() - 1);
+        const size_t rnd = random_range(0, slab_types.size() - 1);
         std::swap(slab_types[i], slab_types[rnd]);
     }
 
@@ -226,7 +237,7 @@ void InitializeSlabHeaps(Core::System& system, KMemoryLayout& memory_layout) {
         // Note: This is an off-by-one error from Nintendo's intention, because GenerateRandomRange
         // is inclusive. However, Nintendo also has the off-by-one error, and it's "harmless", so we
         // will include it ourselves.
-        slab_gap = KSystemControl::GenerateRandomRange(0, total_gap_size);
+        slab_gap = random_range(0, total_gap_size);
     }
 
     // Sort the array, so that we can treat differences between values as offsets to the starts of

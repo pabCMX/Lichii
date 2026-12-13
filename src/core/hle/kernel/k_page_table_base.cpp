@@ -133,6 +133,21 @@ constexpr Common::MemoryPermission ConvertToMemoryPermission(KMemoryPermission p
     return perms;
 }
 
+/// A place for a region or a map of a process. The value follows from the layout seed of the
+/// kernel (KernelCore::LayoutSeed) and the range only, not from an order of calls: the address
+/// space of a process is the same in every boot, as the place of its code is. The same range
+/// gives the same value: the callers take it (the regions) or go on to a search for free space
+/// (FindFreeArea).
+u64 LayoutRandomRange(KernelCore& kernel, u64 min, u64 max) {
+    // SplitMix64 over the range and the seed.
+    u64 z = (min * 0x9e3779b97f4a7c15ULL) ^ (max * 0xc2b2ae3d27d4eb4fULL) ^ kernel.LayoutSeed();
+    z += 0x9e3779b97f4a7c15ULL;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    z ^= z >> 31;
+    return max - min == ~u64{0} ? z : min + z % (max - min + 1);
+}
+
 } // namespace
 
 void KPageTableBase::MemoryRange::Open(KernelCore& kernel) {
@@ -349,10 +364,10 @@ Result KPageTableBase::InitializeForProcess(Svc::CreateProcessFlag as_type, bool
     // Determine random placements for each region.
     size_t alias_rnd = 0, heap_rnd = 0, stack_rnd = 0, kmap_rnd = 0;
     if (enable_aslr) {
-        alias_rnd = KSystemControl::GenerateRandomRange(0, remaining_size / RegionAlignment) * RegionAlignment;
-        heap_rnd = KSystemControl::GenerateRandomRange(0, remaining_size / RegionAlignment) * RegionAlignment;
-        stack_rnd = KSystemControl::GenerateRandomRange(0, remaining_size / RegionAlignment) * RegionAlignment;
-        kmap_rnd = KSystemControl::GenerateRandomRange(0, remaining_size / RegionAlignment) * RegionAlignment;
+        alias_rnd = LayoutRandomRange(m_system.Kernel(), 0, remaining_size / RegionAlignment) * RegionAlignment;
+        heap_rnd = LayoutRandomRange(m_system.Kernel(), 0, remaining_size / RegionAlignment) * RegionAlignment;
+        stack_rnd = LayoutRandomRange(m_system.Kernel(), 0, remaining_size / RegionAlignment) * RegionAlignment;
+        kmap_rnd = LayoutRandomRange(m_system.Kernel(), 0, remaining_size / RegionAlignment) * RegionAlignment;
     }
 
     // Setup heap and alias regions.
@@ -1572,48 +1587,35 @@ KProcessAddress KPageTableBase::FindFreeArea(KProcessAddress region_start, size_
 
     if (num_pages <= region_num_pages) {
         if (this->IsAslrEnabled()) {
-            // Try to directly find a free area up to 8 times.
-            for (size_t i = 0; i < 8; i++) {
-                const size_t random_offset =
-                    KSystemControl::GenerateRandomRange(
-                        0, (region_num_pages - num_pages - guard_pages) * PageSize / alignment) *
-                    alignment;
-                const KProcessAddress candidate =
-                    Common::AlignDown(GetInteger(region_start + random_offset), alignment) + offset;
+            // One direct probe. The candidate follows from the layout seed and the sizes only
+            // (LayoutRandomRange), so a second try would probe the same place.
+            const size_t random_offset =
+                LayoutRandomRange(m_system.Kernel(), 0,
+                                  (region_num_pages - num_pages - guard_pages) * PageSize /
+                                      alignment) *
+                alignment;
+            const KProcessAddress candidate =
+                Common::AlignDown(GetInteger(region_start + random_offset), alignment) + offset;
 
-                KMemoryInfo info;
-                Svc::PageInfo page_info;
-                R_ASSERT(this->QueryInfoImpl(std::addressof(info), std::addressof(page_info),
-                                             candidate));
+            KMemoryInfo info;
+            Svc::PageInfo page_info;
+            R_ASSERT(this->QueryInfoImpl(std::addressof(info), std::addressof(page_info),
+                                         candidate));
 
-                if (info.m_state != KMemoryState::Free) {
-                    continue;
-                }
-                if (!(region_start <= candidate)) {
-                    continue;
-                }
-                if (!(info.GetAddress() + guard_pages * PageSize <= GetInteger(candidate))) {
-                    continue;
-                }
-                if (!(candidate + (num_pages + guard_pages) * PageSize - 1 <=
-                      info.GetLastAddress())) {
-                    continue;
-                }
-                if (!(candidate + (num_pages + guard_pages) * PageSize - 1 <=
-                      region_start + region_num_pages * PageSize - 1)) {
-                    continue;
-                }
-
+            if (info.m_state == KMemoryState::Free && region_start <= candidate &&
+                info.GetAddress() + guard_pages * PageSize <= GetInteger(candidate) &&
+                candidate + (num_pages + guard_pages) * PageSize - 1 <= info.GetLastAddress() &&
+                candidate + (num_pages + guard_pages) * PageSize - 1 <=
+                    region_start + region_num_pages * PageSize - 1) {
                 address = candidate;
-                break;
             }
             // Fall back to finding the first free area with a random offset.
             if (address == 0) {
                 // NOTE: Nintendo does not account for guard pages here.
                 // This may theoretically cause an offset to be chosen that cannot be mapped.
                 // We will account for guard pages.
-                const size_t offset_pages = KSystemControl::GenerateRandomRange(
-                    0, region_num_pages - num_pages - guard_pages);
+                const size_t offset_pages =
+                    LayoutRandomRange(m_system.Kernel(), 0, region_num_pages - num_pages - guard_pages);
                 address = m_memory_block_manager.FindFreeArea(
                     region_start + offset_pages * PageSize, region_num_pages - offset_pages,
                     num_pages, alignment, offset, guard_pages);
