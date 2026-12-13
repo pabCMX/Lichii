@@ -29,6 +29,7 @@
 #include "core/device_memory.h"
 #include "core/device_memory_manager.h"
 #include "core/memory.h"
+#include "core/savestate/host_capture.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_perf.h"
 
@@ -338,6 +339,56 @@ void DeviceMemoryManager<Traits>::Free(DAddr start, size_t size) {
 }
 
 template <typename Traits>
+void DeviceMemoryManager<Traits>::CaptureHostState(Core::SaveState::HostCapture& capture) {
+    {
+        std::scoped_lock lock(impl->recycle_mutex);
+        capture.Copy(impl->recycled, impl->recycled_bytes);
+    }
+    capture.State([this] { return impl->main_allocator.CopyHostState(); },
+                  [this](const auto& state) { impl->main_allocator.ApplyHostState(state); });
+    // The kept pages, as copies: the pages with no bytes yet (most of them, a deferred block
+    // starts with 1024 such pages), and the pages with their bytes.
+    using Kept = std::pair<std::vector<u64>, std::vector<std::pair<u64, KeptPage>>>;
+    capture.State(
+        [this] {
+            std::scoped_lock lock(kept_mutex);
+            Kept kept;
+            size_t with_bytes = 0;
+            for (const auto& entry : kept_pages) {
+                with_bytes += entry.second ? 1 : 0;
+            }
+            kept.first.reserve(kept_pages.size() - with_bytes);
+            kept.second.reserve(with_bytes);
+            for (const auto& [page, bytes] : kept_pages) {
+                if (bytes) {
+                    kept.second.emplace_back(page, *bytes);
+                } else {
+                    kept.first.push_back(page);
+                }
+            }
+            return kept;
+        },
+        [this](const Kept& kept) {
+            std::scoped_lock lock(kept_mutex);
+            kept_pages.clear();
+            for (const u64 page : kept.first) {
+                kept_pages.emplace(page, nullptr);
+            }
+            for (const auto& [page, bytes] : kept.second) {
+                kept_pages.emplace(page, std::make_unique<KeptPage>(bytes));
+            }
+            kept_count.store(kept_pages.size(), std::memory_order_release);
+        });
+}
+
+template <typename Traits>
+void DeviceMemoryManager<Traits>::ClearKeptPages() {
+    std::scoped_lock lk(kept_mutex);
+    kept_pages.clear();
+    kept_count.store(0, std::memory_order_release);
+}
+
+template <typename Traits>
 void DeviceMemoryManager<Traits>::Map(DAddr address, VAddr virtual_address, size_t size, Asid asid,
                                       bool track) {
     Core::Memory::Memory* process_memory = registered_processes[asid.id];
@@ -389,6 +440,34 @@ void DeviceMemoryManager<Traits>::Map(DAddr address, VAddr virtual_address, size
     if (track) {
         TrackContinuityImpl(address, virtual_address, size, asid);
     }
+    EraseMapLog(address, num_pages << Memory::LICHII_PAGEBITS);
+    map_log.emplace(address, MapRecord{address, virtual_address,
+                                       num_pages << Memory::LICHII_PAGEBITS, asid.id, track});
+}
+
+template <typename Traits>
+void DeviceMemoryManager<Traits>::EraseMapLog(DAddr address, size_t size) {
+    const DAddr end = address + size;
+    auto it = map_log.lower_bound(address);
+    if (it != map_log.begin() && std::prev(it)->second.address + std::prev(it)->second.size > address) {
+        --it;
+    }
+    while (it != map_log.end() && it->first < end) {
+        const MapRecord record = it->second;
+        it = map_log.erase(it);
+        if (record.address < address) {
+            MapRecord left = record;
+            left.size = address - record.address;
+            map_log.emplace(left.address, left);
+        }
+        if (record.address + record.size > end) {
+            MapRecord right = record;
+            right.address = end;
+            right.virtual_address += end - record.address;
+            right.size = record.address + record.size - end;
+            it = std::next(map_log.emplace(right.address, right).first);
+        }
+    }
 }
 
 template <typename Traits>
@@ -432,6 +511,7 @@ void DeviceMemoryManager<Traits>::Unmap(DAddr address, size_t size) {
         }
     }
     translation_generation.fetch_add(1, std::memory_order_release);
+    EraseMapLog(address, num_pages << Memory::LICHII_PAGEBITS);
 }
 
 template <typename Traits>
