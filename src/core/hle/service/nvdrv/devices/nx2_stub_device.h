@@ -20,6 +20,7 @@
 
 #include "common/logging.h"
 #include "core/hle/service/nvdrv/devices/nvdevice.h"
+#include "core/savestate/host_capture.h"
 
 namespace Service::Nvidia::Devices {
 
@@ -456,24 +457,37 @@ public:
         return cpu_address ? DeviceAddressOf(*cpu_address) : std::nullopt;
     }
 
+    /// A save state: the tables. The listeners stay as they are.
+    void CaptureHostState(Core::SaveState::HostCapture& capture) {
+        {
+            std::scoped_lock lk{device_mutex};
+            capture.Copy(device_ranges, shared_ranges);
+        }
+        std::scoped_lock lk{mutex};
+        capture.Copy(mappings, sparse_regions);
+    }
+
 private:
     // Separate lock: ranges are recorded from listeners that run under `mutex`.
     std::mutex device_mutex;
     std::map<u64, std::pair<u64, u64>> device_ranges; // cpu start -> (size, device address)
 
     struct SharedRangeKey {
+        static constexpr bool plain_data = true; ///< Common::SaveState::IsPlainData
         size_t asid;
         u64 cpu_address;
         u64 size;
         auto operator<=>(const SharedRangeKey&) const = default;
     };
     struct SharedRange {
+        static constexpr bool plain_data = true; ///< Common::SaveState::IsPlainData
         u64 device_address;
         u32 references;
     };
     std::map<SharedRangeKey, SharedRange> shared_ranges;
 
     struct Mapping {
+        static constexpr bool plain_data = true; ///< Common::SaveState::IsPlainData
         u64 gpu_address;
         u64 cpu_address;
         u64 size;

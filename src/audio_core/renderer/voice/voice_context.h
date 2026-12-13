@@ -3,6 +3,7 @@
 #pragma once
 
 #include <array>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -124,6 +125,17 @@ public:
      * Update all voice states, copying AudioRenderer-side states to host-side states.
      */
     void UpdateStateByDspShared();
+
+    /// The biquad filter fades, for a save state. Their count never changes.
+    [[nodiscard]] std::vector<VoiceBiquadFade>& BiquadFades() {
+        return biquad_fades;
+    }
+
+    /// The members that belong to the host process (see Kernel::KThread::ForEachHostMember).
+    template <typename F>
+    void ForEachHostMember(F&& each) {
+        each(std::addressof(biquad_fades), sizeof(biquad_fades));
+    }
 
 private:
     /// Sorted voices

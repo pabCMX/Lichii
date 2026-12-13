@@ -9,6 +9,7 @@
 #include "core/hle/service/ipc_helpers.h"
 #include "core/hle/service/set/system_settings_server.h"
 #include "core/hle/service/sm/sm.h"
+#include "core/savestate/host_capture.h"
 #include "hid_core/hid_core.h"
 #include "hid_core/hid_util.h"
 #include "hid_core/resource_manager.h"
@@ -111,6 +112,24 @@ void ResourceManager::Initialize() {
     InitializeAHidSampler();
 
     is_initialized = true;
+}
+
+void ResourceManager::CaptureHostState(Core::SaveState::HostCapture& capture) {
+    // HID writes the pad state through a host pointer to each applet's shared memory. After a
+    // load from a file of another boot the kernel object of the memory and the game's page
+    // table are the file's, and the memory can be at another place in guest memory. Nothing
+    // else of HID is in a save state yet. The hid session gives this entry, so a game that
+    // closed every hid session and still has an applet resource is not covered.
+    capture.OnLoad([this] {
+        {
+            std::scoped_lock lock{shared_mutex};
+            applet_resource->RefreshSharedMemoryAddresses();
+        }
+        // The NPad exists from the first use of HID on. It takes the lock itself.
+        if (npad != nullptr) {
+            npad->RefreshSharedMemory();
+        }
+    });
 }
 
 std::shared_ptr<AppletResource> ResourceManager::GetAppletResource() const {

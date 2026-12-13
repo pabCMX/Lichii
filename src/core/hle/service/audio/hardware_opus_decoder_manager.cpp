@@ -71,6 +71,29 @@ Result IHardwareOpusDecoderManager::OpenHardwareOpusDecoder(
     R_SUCCEED();
 }
 
+std::shared_ptr<IHardwareOpusDecoder> IHardwareOpusDecoderManager::Remake(
+    const IHardwareOpusDecoder::Setup& setup) {
+    auto decoder{std::make_shared<IHardwareOpusDecoder>(system, impl.GetHardwareOpus())};
+    Result result = ResultSuccess;
+    if (setup.multi_stream != 0) {
+        OpusMultiStreamParametersEx params{};
+        params.sample_rate = setup.sample_rate;
+        params.channel_count = setup.channel_count;
+        params.total_stream_count = setup.total_stream_count;
+        params.stereo_stream_count = setup.stereo_stream_count;
+        params.use_large_frame_size = setup.use_large_frame_size != 0;
+        params.mappings = setup.mappings;
+        result = decoder->Initialize(params, nullptr, setup.transfer_memory_size);
+    } else {
+        OpusParametersEx params{};
+        params.sample_rate = setup.sample_rate;
+        params.channel_count = setup.channel_count;
+        params.use_large_frame_size = setup.use_large_frame_size != 0;
+        result = decoder->Initialize(params, nullptr, setup.transfer_memory_size);
+    }
+    return result.IsSuccess() ? decoder : nullptr;
+}
+
 Result IHardwareOpusDecoderManager::GetWorkBufferSize(Out<u32> out_size, OpusParameters params) {
     R_TRY(impl.GetWorkBufferSize(params, *out_size));
     LOG_DEBUG(Service_Audio, "sample_rate {} channel_count {} -- returned size {:#x}",

@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "common/common_types.h"
+#include "core/savestate/host_only.h"
 #include "hid_core/hid_types.h"
 #include "hid_core/resources/ring_lifo.h"
 
@@ -120,6 +121,13 @@ private:
     Core::HID::HIDCore& hid_core;
     std::mutex mutex;
     std::unordered_map<u64, std::unique_ptr<Session>> sessions;
+    Core::SaveState::HostOnlyCheck host_only{[this]() -> std::optional<std::string> {
+        std::scoped_lock lock{mutex};
+        if (sessions.empty()) {
+            return std::nullopt;
+        }
+        return "the game uses a mouse pointer";
+    }};
 };
 
 } // namespace Service::HID

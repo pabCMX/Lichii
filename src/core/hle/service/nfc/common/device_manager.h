@@ -102,7 +102,7 @@ private:
     std::array<std::shared_ptr<NfcDevice>, 10> devices{};
 
     Core::System& system;
-    KernelHelpers::ServiceContext service_context;
+    KernelHelpers::ServiceContext& service_context;
     Kernel::KEvent* availability_change_event;
     std::shared_ptr<Service::Set::ISystemSettingsServer> m_set_sys;
 };

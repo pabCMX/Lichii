@@ -71,6 +71,18 @@ public:
      */
     u32 GetNodeCount() const;
 
+    /// The edges, for a save state: their storage is its own allocation, not a part
+    /// of the renderer's work buffer.
+    [[nodiscard]] std::vector<bool>& Edges() {
+        return edges.buffer;
+    }
+
+    /// The member that belongs to the host process (see Kernel::KThread::ForEachHostMember).
+    template <typename F>
+    void ForEachHostMember(F&& each) {
+        edges.ForEachHostMember(each);
+    }
+
 private:
     /// Edges for the current graph
     BitArray edges;

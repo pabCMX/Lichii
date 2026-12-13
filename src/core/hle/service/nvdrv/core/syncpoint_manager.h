@@ -15,6 +15,10 @@ namespace Tegra::Host1x {
 class Host1x;
 } // namespace Tegra::Host1x
 
+namespace Core::SaveState {
+class HostCapture;
+}
+
 namespace Service::Nvidia::NvCore {
 
 enum class ChannelType : u32 {
@@ -127,6 +131,10 @@ public:
         0x37, // `NvJpg`
         0x0,  // `TSec` is unimplemented
     };        //!< Maps each channel ID to a constant syncpoint
+
+    /// Gives the counters of every syncpoint to a save state
+    /// (core/savestate/service_capture.cpp).
+    void CaptureHostState(Core::SaveState::HostCapture& capture);
 
 private:
     /**

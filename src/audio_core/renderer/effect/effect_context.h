@@ -71,4 +71,12 @@ private:
     size_t dsp_state_count{};
 };
 
+/// The effects whose state a save state load from a file made new, which the render thread has
+/// not set up yet (System::CaptureHostState, CommandGenerator::GenerateEffectCommand). The mark
+/// is kept outside the effect: an effect lives in the game's work buffer, whose size the game
+/// gets. With no mark, a check is one atomic load.
+void MarkEffectStateNew(const EffectInfoBase& effect);
+[[nodiscard]] bool IsEffectStateNew(const EffectInfoBase& effect);
+void ClearEffectStateNew(const EffectInfoBase& effect);
+
 } // namespace AudioCore::Renderer

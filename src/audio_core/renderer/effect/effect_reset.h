@@ -8,6 +8,7 @@
 #include "audio_core/renderer/effect/capture.h"
 #include "audio_core/renderer/effect/compressor.h"
 #include "audio_core/renderer/effect/delay.h"
+#include "audio_core/renderer/effect/effect_context.h"
 #include "audio_core/renderer/effect/i3dl2.h"
 #include "audio_core/renderer/effect/light_limiter.h"
 #include "audio_core/renderer/effect/reverb.h"
@@ -21,6 +22,8 @@ namespace AudioCore::Renderer {
  * @param type   - Type of the new effect to create.
  */
 static void ResetEffect(EffectInfoBase* effect, const EffectInfoBase::Type type) {
+    // Another effect takes the slot: a save state load's mark was for the old one.
+    ClearEffectStateNew(*effect);
     *effect = {};
 
     switch (type) {

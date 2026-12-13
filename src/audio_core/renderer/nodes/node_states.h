@@ -176,6 +176,21 @@ public:
      */
     std::pair<std::span<u32>::reverse_iterator, size_t> GetSortedResuls() const;
 
+    /// The members that belong to the host process (see Kernel::KThread::ForEachHostMember).
+    template <typename F>
+    void ForEachHostMember(F&& each) {
+        nodes_found.ForEachHostMember(each);
+        nodes_complete.ForEachHostMember(each);
+    }
+
+    /// After a load of a save state from a file: the two bit vectors above are this machine's
+    /// and the count of nodes is the file's. Gives them that count, all bits clear, as
+    /// ResetState leaves them.
+    void SizeScratchAfterLoad() {
+        nodes_found.buffer.assign(node_count, false);
+        nodes_complete.buffer.assign(node_count, false);
+    }
+
 private:
     /// Number of nodes in the graph
     u32 node_count{};

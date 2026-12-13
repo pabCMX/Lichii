@@ -36,12 +36,25 @@ IHardwareOpusDecoder::~IHardwareOpusDecoder() = default;
 Result IHardwareOpusDecoder::Initialize(const OpusParametersEx& params,
                                         Kernel::KTransferMemory* transfer_memory,
                                         u64 transfer_memory_size) {
+    setup = {.multi_stream = 0,
+             .transfer_memory_size = static_cast<u32>(transfer_memory_size),
+             .sample_rate = params.sample_rate,
+             .channel_count = params.channel_count,
+             .use_large_frame_size = params.use_large_frame_size ? 1U : 0U};
     return impl->Initialize(params, transfer_memory, transfer_memory_size);
 }
 
 Result IHardwareOpusDecoder::Initialize(const OpusMultiStreamParametersEx& params,
                                         Kernel::KTransferMemory* transfer_memory,
                                         u64 transfer_memory_size) {
+    setup = {.multi_stream = 1,
+             .transfer_memory_size = static_cast<u32>(transfer_memory_size),
+             .sample_rate = params.sample_rate,
+             .channel_count = params.channel_count,
+             .total_stream_count = params.total_stream_count,
+             .stereo_stream_count = params.stereo_stream_count,
+             .use_large_frame_size = params.use_large_frame_size ? 1U : 0U,
+             .mappings = params.mappings};
     return impl->Initialize(params, transfer_memory, transfer_memory_size);
 }
 

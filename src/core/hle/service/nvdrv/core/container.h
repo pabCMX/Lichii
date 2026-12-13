@@ -14,6 +14,10 @@
 #include "core/device_memory_manager.h"
 #include "core/hle/service/nvdrv/nvdata.h"
 
+namespace Core::SaveState {
+class HostCapture;
+}
+
 namespace Kernel {
 class KProcess;
 }
@@ -72,6 +76,9 @@ public:
     const NvMap& GetNvMapFile() const;
 
     SyncpointManager& GetSyncpointManager();
+
+    /// A save state: the syncpoint counters and each session's heap mapper.
+    void CaptureHostState(Core::SaveState::HostCapture& capture);
 
     const SyncpointManager& GetSyncpointManager() const;
 

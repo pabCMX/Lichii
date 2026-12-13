@@ -33,6 +33,8 @@ public:
 
     std::shared_ptr<ResourceManager> GetResourceManager();
 
+    void CaptureHostState(Core::SaveState::HostCapture& capture) override;
+
 private:
     Result CreateAppletResource(OutInterface<IAppletResource> out_applet_resource,
                                 ClientAppletResourceUserId aruid);

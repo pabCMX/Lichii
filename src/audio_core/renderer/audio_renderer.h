@@ -7,6 +7,10 @@
 #include "audio_core/renderer/system.h"
 #include "core/hle/service/audio/errors.h"
 
+namespace Core::SaveState {
+class HostCapture;
+}
+
 namespace Core {
 class System;
 }
@@ -51,6 +55,9 @@ public:
      * Finalize the renderer for shutdown.
      */
     void Finalize();
+
+    /// A save state: the state of the renderer's system.
+    void CaptureHostState(Core::SaveState::HostCapture& capture);
 
     /**
      * Get the renderer's system.
