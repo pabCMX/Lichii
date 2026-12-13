@@ -3480,6 +3480,22 @@ BSD_USA::~BSD_USA() {
         room_member->Unbind(proxy_packet_received);
     }
     proxy_packet_received.reset();
+    // The last bsd service of the game: its descriptors go with it, so that the next game
+    // starts with none.
+    decltype(file_descriptors) closed;
+    {
+        std::scoped_lock table_lock{file_descriptors_mutex};
+        closed = std::move(file_descriptors);
+        file_descriptors = {};
+        for (u64& generation : file_descriptor_generations) {
+            ++generation;
+        }
+    }
+    for (std::optional<FileDescriptor>& descriptor : closed) {
+        if (descriptor && descriptor->event_fd) {
+            descriptor->event_fd->Close();
+        }
+    }
 }
 
 std::unique_lock<std::mutex> BSD_USA::LockService() noexcept {
