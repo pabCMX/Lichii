@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "common/common_types.h"
+#include "common/savestate/plain_pack.h"
 
 namespace Common {
 template <typename VaType, size_t AddressSpaceBits>
@@ -136,6 +137,47 @@ public:
 
     VaType GetVAStart() const {
         return virt_start;
+    }
+
+    /// What is allocated, for a save state: a copy to take and to give back.
+    struct HostState {
+        std::vector<typename Base::Block> blocks;
+        VaType current_linear_alloc_end{};
+
+        /// A save state for a later boot (common/savestate/plain_pack.h): the address and the
+        /// mapping of each block. A flat allocator's blocks have nothing else.
+        friend void Pack(Common::SaveState::Packer& out, const HostState& state) {
+            out.Count(state.blocks.size());
+            for (const auto& block : state.blocks) {
+                Pack(out, block.virt);
+                Pack(out, block.phys);
+            }
+            Pack(out, state.current_linear_alloc_end);
+        }
+        friend bool Unpack(Common::SaveState::Unpacker& in, HostState& state) {
+            u64 count = 0;
+            if (!in.Count(count)) {
+                return false;
+            }
+            state.blocks.clear();
+            for (u64 index = 0; index < count; ++index) {
+                typename Base::Block block;
+                if (!Unpack(in, block.virt) || !Unpack(in, block.phys)) {
+                    return false;
+                }
+                state.blocks.push_back(block);
+            }
+            return Unpack(in, state.current_linear_alloc_end);
+        }
+    };
+    [[nodiscard]] HostState CopyHostState() {
+        std::scoped_lock lock(this->block_mutex);
+        return {this->blocks, current_linear_alloc_end};
+    }
+    void ApplyHostState(const HostState& state) {
+        std::scoped_lock lock(this->block_mutex);
+        this->blocks = state.blocks;
+        current_linear_alloc_end = state.current_linear_alloc_end;
     }
 
 private:
