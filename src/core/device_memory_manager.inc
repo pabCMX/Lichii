@@ -971,6 +971,25 @@ void DeviceMemoryManager<Traits>::UnregisterProcess(Asid asid) {
 }
 
 template <typename Traits>
+void DeviceMemoryManager<Traits>::ReleaseCachedPagesForLoad() {
+    while (deferred_cached_updates.load(std::memory_order_acquire) != 0) {
+        std::this_thread::yield();
+    }
+    // A watch can outlive its mapping. A fence write can also back a hole that an
+    // old image skipped when it took its watch. Neither table implies the other.
+    for (auto* process : registered_processes) {
+        if (process) {
+            process->ReleaseRasterizerPagesForLoad();
+        }
+    }
+    for (auto& entry : *cached_pages) {
+        for (size_t i = 0; i < subentries; ++i) {
+            entry.Count(i).store(0, std::memory_order_relaxed);
+        }
+    }
+}
+
+template <typename Traits>
 void DeviceMemoryManager<Traits>::UpdatePagesCachedCountNoLock(DAddr addr, size_t size, s32 delta) {
     const std::array<std::pair<DAddr, size_t>, 1> single{{{addr, size}}};
     UpdatePagesCachedRangesNoLock(single, delta);

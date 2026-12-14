@@ -25,6 +25,8 @@
 #include "core/hle/kernel/kernel.h"
 #include "core/memory.h"
 #include "tests/core/system_test_context.h"
+#include "tests/video_core/load_gpu.h"
+#include "video_core/nx2.h"
 #include "video_core/control/channel_state.h"
 #include "video_core/engines/sw_blitter/blitter.h"
 #include "video_core/gpu.h"
@@ -565,6 +567,10 @@ struct TextureCacheTestAccess {
         cache.UpdateRenderTargets(true, 1);
     }
     template <class C>
+    static void Track(C& cache, ImageId id) {
+        cache.TrackImage(cache.slot_images[id], id);
+    }
+    template <class C>
     static void QueueDownload(C& cache, ImageId id) {
         cache.uncommitted_downloads.push_back({.is_swizzle = true, .object_id = id});
     }
@@ -863,6 +869,62 @@ TEST_CASE("A plain texture array uploads only the layers that are dirty",
     CHECK(uploads_by_layer(image));
 }
 
+TEST_CASE("A load retires an image over a hole filled by the fence drain",
+          "[texture_cache][savestate]") {
+    Tests::WithLoadGpu([](Tests::LoadGpu& load) {
+        using namespace VideoCore::SaveState;
+        constexpr DAddr addr = 0x10000;
+        constexpr DAddr hole = addr + 0x1000;
+        constexpr GPUVAddr gpu = 0x100000;
+        auto& device = load.system.Host1x().MemoryManager();
+        auto memory = std::make_shared<Tegra::MemoryManager>(load.system, device, 32, 1ULL << 31, 16);
+        load.system.GPU().InitAddressSpace(*memory);
+        auto state = load.system.GPU().AllocateChannel();
+        state->memory_manager = memory.get();
+        load.system.GPU().InitChannel(*state, 0);
+        memory->Map(gpu, addr, 0x4000, Tegra::PTEKind::PITCH, false);
+        TestRuntime runtime;
+        auto cache = std::make_unique<Cache>(runtime, device);
+        cache->CreateChannel(*state);
+        cache->BindToChannel(state->bind_id);
+        const auto saved = CurrentMaps(load.system);
+        device.Unmap(hole, 0x1000);
+        const auto id = Access::Insert(*cache, MakeInfo(), gpu, addr);
+        Access::Track(*cache, id);
+        const auto size = Access::Image(*cache, id).unswizzled_size_bytes;
+        Access::WriteGpu(*cache, id, std::vector<u8>(size, 0xA5));
+        Access::QueueDownload(*cache, id);
+        cache->CommitAsyncFlushes();
+        REQUIRE(device.IsRangeCached(addr, 0x1000));
+        REQUIRE_FALSE(device.IsRangeCached(hole, 0x1000));
+        Tegra::Nx2SetSparseBacking([&](u64, u64, const u8*) {
+            if (!device.GetPointer<u8>(hole)) {
+                device.Map(hole, hole, 0x1000, load.asid);
+            }
+        });
+        SCOPE_EXIT { Tegra::Nx2SetSparseBacking({}); };
+        Tegra::Nx2AddSparseSpan(gpu + 0x1000, 0x1000);
+        load.drain = [&] { cache->PopAsyncFlushes(); };
+        load.drop_images = [&] { return cache->ReloadGuestImages(); };
+        REQUIRE(WaitFenceWork(load.system, std::chrono::seconds{1}));
+        REQUIRE(device.GetPointer<u8>(hole) != nullptr);
+        CHECK(*device.GetPointer<u8>(hole) == 0xA5);
+        const auto plan = PlanMapRestore(load.system, saved, {});
+        REQUIRE(plan.refusal.empty());
+        REQUIRE(plan.device.Empty());
+        REQUIRE(plan.spaces.size() == 1);
+        REQUIRE(plan.spaces.front().maps.Empty());
+        UnmapForRestore(load.system, plan);
+        MapForRestore(load.system, plan);
+        CHECK(Access::ImagesIn(*cache, addr, 0x4000) == 0);
+        CHECK_FALSE(device.IsRangeCached(hole, 0x1000));
+        device.UpdatePagesCachedCount(hole, 0x1000, 1);
+        CHECK(load.process.GetPageTable().GetImpl().entries[0x11].Type() ==
+              Common::PageType::RasterizerCachedMemory);
+        device.UpdatePagesCachedCount(hole, 0x1000, -1);
+    });
+}
+
 TEST_CASE("Async image downloads and the delete tick both hold the image alive",
           "[video_core][texture_cache][image_lifetime]") {
     Fixture f;
@@ -1066,6 +1128,20 @@ TEST_CASE("Hinted BC7 lookup waits for GPU-written native overlap bytes",
     std::vector<u8> written(CalculateUnswizzledSizeBytes(native));
     written[16] = 0x5a;
     Access::WriteGpu(*f.cache, target, std::move(written));
+
+    SECTION("A load releases the overlap watch before the next upload") {
+        REQUIRE_FALSE(Access::Find(*f.cache, gob, gpu_addr));
+        REQUIRE(f.device.IsRangeCached(cpu_addr, 0x1000));
+        f.runtime.completed_tick = 1;
+        f.cache->ReloadGuestImages();
+        CHECK_FALSE(f.device.IsRangeCached(cpu_addr, 0x1000));
+        CHECK(f.runtime.freed_staging_tick == 1);
+        f.device.UpdatePagesCachedCount(cpu_addr, 0x1000, 1);
+        Access::PollWritebacks(*f.cache);
+        CHECK(f.device.IsRangeCached(cpu_addr, 0x1000));
+        CHECK(f.bytes[0x40] == 0);
+        f.device.UpdatePagesCachedCount(cpu_addr, 0x1000, -1);
+    }
 
     SECTION("An in-flight writeback preserves intervening guest writes") {
         REQUIRE_FALSE(Access::Find(*f.cache, gob, gpu_addr));

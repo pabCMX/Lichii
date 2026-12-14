@@ -197,6 +197,9 @@ public:
 
     void UpdatePagesCachedCount(DAddr addr, size_t size, s32 delta);
 
+    /// At a stopped load, after the last old cache owner and before any map change.
+    void ReleaseCachedPagesForLoad();
+
     /// Whether every page of [addr, addr + size) is cached: guest CPU writes to it reach the
     /// rasterizer (Core::Memory's write paths) instead of landing unseen.
     [[nodiscard]] bool IsRangeCached(DAddr addr, size_t size) const;

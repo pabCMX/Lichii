@@ -69,8 +69,8 @@ void NoteCpuWrite(const u8* pointer, size_t size);
 /// The same, by device address, after a service wrote the range (GPU::InvalidateRegion).
 void NoteDeviceWrite(DAddr address, u64 size);
 
-/// The GPU thread stopped: writes what was recorded and releases the recorder.
-void OnGpuShutdown();
+/// At shutdown or a stopped load, finish the trace and release its page watches.
+void FinishRecording();
 
 void NoteGmmuMap(const Tegra::MemoryManager& memory_manager, const MapLog::Entry& entry);
 void NoteGmmuUnmap(const Tegra::MemoryManager& memory_manager, GPUVAddr gpu_address, u64 size);

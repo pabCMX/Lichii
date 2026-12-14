@@ -3488,6 +3488,7 @@ VideoCore::GuestImageStats TextureCache<P>::ReloadGuestImages() {
     // memory, through the channel that uses it, as in a later boot. Nothing is refreshed or
     // queued here.
     CancelAsyncOverlapDownloads(0, u64{1} << 48);
+    FinishAsyncOverlapDownloads(true);
     overlap_writeback_ranges.clear();
     overlap_writeback_ticks.clear();
     std::vector<ImageId> images;

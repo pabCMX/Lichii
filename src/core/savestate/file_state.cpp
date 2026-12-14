@@ -293,7 +293,7 @@ json SaveStateFiles(System& system, const std::filesystem::path& folder,
             part_done("counters");
             // The GPU's own copies of buffers and images go to guest memory, where the memory
             // image takes them.
-            placeholders = VideoCore::SaveState::DropBuffers(system, true);
+            placeholders = VideoCore::SaveState::DropBuffers(system);
             part_done("drop_buffers");
             images = VideoCore::SaveState::FlushImages(system);
             part_done("flush_images");
@@ -577,7 +577,7 @@ json LoadStateFiles(System& system, const std::filesystem::path& folder,
         return damaged(reason);
     };
     try {
-        VideoCore::ListPlaceholders placeholders;
+        VideoCore::SaveState::RetiredCaches retired;
         // The samples counter as the load finds it: the count of the time before the load.
         VideoCore::SamplesCounterState samples;
         VideoCore::SaveState::ParkedSplits splits;
@@ -586,10 +586,7 @@ json LoadStateFiles(System& system, const std::filesystem::path& folder,
             splits = VideoCore::SaveState::ParkedSplitsNow(system);
             VideoCore::SaveState::DropWaits(system);
             part_start = Clock::now();
-            placeholders = VideoCore::SaveState::DropBuffers(system, false);
-            part_done("drop_buffers");
-            part_start = Clock::now();
-            VideoCore::SaveState::UnmapForRestore(system, map_restore);
+            retired = VideoCore::SaveState::UnmapForRestore(system, map_restore);
             part_done("gpu_unmap");
         });
         step_done("plan_and_gpu_unmap");
@@ -620,12 +617,11 @@ json LoadStateFiles(System& system, const std::filesystem::path& folder,
             part_done("gpu_map");
             gpu_ok = VideoCore::SaveState::Load(system, files.gpu, error);
             part_done("gpu_state");
-            // Every cache entry is of this boot's time: all of guest memory counts as written, and
-            // every image that the GPU drew loads from guest memory.
+            // Invalidate cached data for the restored ranges before restoring native order marks.
             VideoCore::SaveState::InvalidateRestored(system, GuestMemoryRanges(system));
             part_done("gpu_invalidate");
-            VideoCore::SaveState::ReloadImages(system);
-            part_done("gpu_reload_images");
+            VideoCore::SaveState::RestoreNativeOrder(system);
+            part_done("gpu_native_order");
         });
         if (!gpu_ok) {
             throw damaged_once(error);
@@ -675,8 +671,8 @@ json LoadStateFiles(System& system, const std::filesystem::path& folder,
             {"code_changed", code_changed},
             {"page_bitmaps_wrong", system.Kernel().CountInconsistentPageBitmaps()},
             // GPU-written list words of the time before the load. The load dropped them.
-            {"owed_list_words", placeholders.owed_words},
-            {"list_qmd_grids", placeholders.qmd_grids},
+            {"owed_list_words", retired.placeholders.owed_words},
+            {"list_qmd_grids", retired.placeholders.qmd_grids},
             {"samples_counter", SamplesCounterJson(samples)},
             {"parked_methods", splits.parked_methods},
             {"split_method_end", splits.split_method_end},

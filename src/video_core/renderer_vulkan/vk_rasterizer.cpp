@@ -5648,8 +5648,12 @@ bool RasterizerVulkan::WaitFenceWork(std::chrono::milliseconds limit) {
 
 VideoCore::ListPlaceholders RasterizerVulkan::DropGuestBuffers(bool write_back) {
     RENDER_LEND_RESULT(DropGuestBuffers(write_back))
-    // The work that fences still hold runs first: downloads and syncpoint signals.
-    fence_manager.WaitPendingFences(true);
+    // A load has already drained the fence writes before taking its map snapshot.
+    if (write_back) {
+        fence_manager.WaitPendingFences(true);
+    } else {
+        pipeline_cache.DropGuestShaders();
+    }
     VideoCore::ListPlaceholders placeholders;
     {
         std::scoped_lock lock{buffer_cache.mutex};

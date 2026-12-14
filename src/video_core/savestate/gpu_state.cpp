@@ -133,8 +133,8 @@ bool SettleGpu(Core::System& system, std::optional<std::chrono::milliseconds> fe
     return false;
 }
 
-/// The native order runs of the last Load (StateKind::NativeOrderPages), which ReloadImages puts
-/// back after the images. A state without the record has none. GPU thread only.
+/// The native order runs of the last Load (StateKind::NativeOrderPages), which RestoreNativeOrder
+/// installs after the map changes. A state without the record has none. GPU thread only.
 std::vector<std::pair<DAddr, u64>> g_loaded_native_order;
 
 /// The record of the native order runs: their count, then each address and size.
@@ -227,18 +227,15 @@ VideoCore::GuestImageStats FlushImages(Core::System& system) {
     return stats;
 }
 
-VideoCore::GuestImageStats ReloadImages(Core::System& system) {
-    VideoCore::GuestImageStats stats;
+void RestoreNativeOrder(Core::System& system) {
     const auto native_order = std::exchange(g_loaded_native_order, {});
-    GpuSplit::Get().Run([&system, &stats, &native_order] {
+    GpuSplit::Get().Run([&system, &native_order] {
         if (auto* rasterizer = system.GPU().Renderer().ReadRasterizer(); rasterizer != nullptr) {
-            stats = rasterizer->ReloadGuestImages();
             // Guest memory holds the save's bytes: those in the native GOB order with no image
             // over them are those of the save.
             rasterizer->RestoreNativeOrderRuns(native_order);
         }
     });
-    return stats;
 }
 
 void DropWaits(Core::System& system) {

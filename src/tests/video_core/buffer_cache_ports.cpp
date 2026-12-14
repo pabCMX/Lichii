@@ -20,12 +20,18 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include "common/page_table.h"
+#include "common/scope_exit.h"
 #include "core/core.h"
 #include "core/device_memory.h"
+#include "core/frontend/emu_window.h"
+#include "core/frontend/graphics_context.h"
+#include "core/gpu_dirty_memory_manager.h"
 #include "core/hle/kernel/k_process.h"
+#include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/memory.h"
 #include "tests/core/system_test_context.h"
+#include "tests/video_core/load_gpu.h"
 #include "shader_recompiler/storage_write_extent.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/buffer_cache/compute_write_grid.h"
@@ -34,6 +40,7 @@
 #include "video_core/control/channel_state.h"
 #include "video_core/gpu.h"
 #include "video_core/nx2_owed_words.h"
+#include "video_core/renderer_base.h"
 #include "video_core/renderer_null/null_rasterizer.h"
 
 namespace {
@@ -745,6 +752,17 @@ public:
     explicit ReadRasterizer(C& cache_) : cache{cache_} {}
 
     std::function<void(DAddr, u64)> on_shader_invalidation;
+    Tests::LoadGpu* load{};
+
+    bool WaitFenceWork(std::chrono::milliseconds) override {
+        if (load && load->drain) {
+            load->drain();
+        }
+        return true;
+    }
+    VideoCore::GuestImageStats ReloadGuestImages() override {
+        return load && load->drop_images ? load->drop_images() : VideoCore::GuestImageStats{};
+    }
 
     void FinishRead(DAddr addr, u64 size) override {
         cache.FinishReadDownloads(addr, size);
@@ -776,9 +794,13 @@ public:
             on_shader_invalidation(addr, size);
         }
     }
-    void OnCacheInvalidation(DAddr, u64) override {}
-    bool OnCPUWrite(DAddr, u64) override {
-        return false;
+    void OnCacheInvalidation(DAddr addr, u64 size) override {
+        if (load && load->gather) {
+            load->gather(addr, size);
+        }
+    }
+    bool OnCPUWrite(DAddr addr, u64 size) override {
+        return load && load->cpu_write && load->cpu_write(addr, size);
     }
     void InvalidateGPUCache() override {}
     void UnmapMemory(DAddr, u64) override {}
@@ -799,6 +821,112 @@ private:
 };
 
 } // namespace
+
+void Tests::WithLoadGpu(const std::function<void(LoadGpu&)>& test) {
+    struct Window final : Core::Frontend::EmuWindow {
+        std::unique_ptr<Core::Frontend::GraphicsContext> CreateSharedContext() const override {
+            return std::make_unique<Core::Frontend::GraphicsContext>();
+        }
+        bool IsShown() const override {
+            return false;
+        }
+    } window;
+    struct Renderer final : VideoCore::RendererBase {
+        Renderer(Window& window, VideoCore::RasterizerInterface& r)
+            : RendererBase{window, window.CreateSharedContext()}, rasterizer{r} {}
+        VideoCore::RasterizerInterface* ReadRasterizer() override {
+            return &rasterizer;
+        }
+        void Composite(std::span<const Tegra::FramebufferConfig>) override {}
+        std::vector<u8> GetAppletCaptureBuffer() override {
+            return {};
+        }
+        std::string GetDeviceVendor() const override {
+            return "test";
+        }
+        VideoCore::RasterizerInterface& rasterizer;
+    };
+    ScopedSystemTestContext context;
+    const auto backend = Settings::values.renderer_backend.GetValue();
+    Settings::values.renderer_backend.SetValue(Settings::RendererBackend::Null);
+    SCOPE_EXIT { Settings::values.renderer_backend.SetValue(backend); };
+    Core::System system;
+    REQUIRE(system.Initialize());
+    auto& kernel = system.Kernel();
+    Kernel::KThread bootstrap{kernel};
+    REQUIRE(Kernel::KThread::InitializeDummyThread(system, &bootstrap, nullptr).IsSuccess());
+    kernel.SetCurrentEmuThread(&bootstrap);
+    REQUIRE(system.InitializeForGpuReplay(window, 0) == Core::SystemResultStatus::Success);
+    Kernel::KProcess process{kernel};
+    auto& table = process.GetPageTable().GetImpl();
+    table.Resize(24, 12);
+    process.GetMemory().SetCurrentPageTable(process);
+    process.GetMemory().SetGPUDirtyManagers(system.GetGPUDirtyMemoryManager());
+    auto& device = system.Host1x().MemoryManager();
+    LoadGpu load{system, process, device.RegisterProcess(&process.GetMemory())};
+    Runtime runtime;
+    auto cache = std::make_unique<Cache>(device, runtime);
+    ReadRasterizer rasterizer{*cache};
+    rasterizer.load = &load;
+    system.GPU().BindRenderer(std::make_unique<Renderer>(window, rasterizer));
+    SCOPE_EXIT {
+        device.Unmap(0x10000, 0x4000);
+        device.UnregisterProcess(load.asid);
+        kernel.UnregisterKernelObject(&process);
+        system.ShutdownMainProcess();
+        kernel.SetCurrentEmuThread(nullptr);
+        kernel.UnregisterKernelObject(&bootstrap);
+    };
+    const auto base = reinterpret_cast<uintptr_t>(system.DeviceMemory().buffer.BackingBasePointer());
+    for (u64 page = 0x10; page < 0x14; ++page) {
+        table.entries.GetAndFault(page).Store(false, Common::PageType::Memory, 1, base);
+    }
+    device.Map(0x10000, 0x10000, 0x4000, load.asid);
+    test(load);
+}
+
+TEST_CASE("A load retires orphan watches even when no map changes", "[buffer_ports][savestate]") {
+    Tests::WithLoadGpu([](Tests::LoadGpu& load) {
+        using namespace VideoCore::SaveState;
+        auto& device = load.system.Host1x().MemoryManager();
+        auto& memory = load.process.GetMemory();
+        auto& pages = load.process.GetPageTable().GetImpl().entries;
+        constexpr DAddr addr = 0x10000;
+        device.UpdatePagesCachedCount(addr, 0x3000, 1);
+        device.UpdatePagesCachedCount(addr, 0x1000, 1);
+        memory.RasterizerMarkRegionCached(addr, 0x1000, false);
+        device.Unmap(addr + 0x2000, 0x1000);
+        const auto plan = PlanMapRestore(load.system, CurrentMaps(load.system), {});
+        REQUIRE(plan.refusal.empty());
+        REQUIRE(plan.device.Empty());
+        REQUIRE(device.IsRangeCached(addr, 0x3000));
+        REQUIRE(pages[0x10].Type() == Common::PageType::Memory);
+        UnmapForRestore(load.system, plan);
+        MapForRestore(load.system, plan);
+        SECTION("The old CPU view can outlive its device mapping") {
+            for (u64 page = 0x10; page < 0x13; ++page) {
+                CHECK_FALSE(device.IsRangeCached(page << 12, 0x1000));
+                CHECK(pages[page].Type() == Common::PageType::Memory);
+            }
+        }
+        SECTION("A guest write reaches a GPU-written buffer after its first upload") {
+            Runtime runtime;
+            auto cache = std::make_unique<Cache>(device, runtime);
+            load.cpu_write = [&](DAddr at, u64 size) { return cache->OnCPUWrite(at, size); };
+            load.gather = [&](DAddr at, u64 size) { cache->CachedWriteMemory(at, size); };
+            const auto id = Access::Register(*cache, addr, 0x1000);
+            Access::Upload(*cache, id, addr, 0x1000);
+            Access::MarkWritten(*cache, id, addr, 0x1000);
+            auto& bytes = Access::Get(*cache, id).bytes;
+            std::ranges::fill(bytes, 0xA5);
+            memory.Write32(addr + 0xF00, 0);
+            CHECK(load.system.GPU().HasPendingCPUWrites(addr + 0xF00, 4));
+            load.system.GPU().InvalidateGPUCache();
+            CHECK(bytes[0xF00] == 0);
+            CHECK(bytes[0xEFF] == 0xA5);
+        }
+    });
+}
 
 TEST_CASE("Storage ranges with a gap are not remembered as one segment", "[buffer_ports]") {
     BasicFixture<MultiRangeRuntime, MultiRangeCache> f;

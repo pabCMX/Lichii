@@ -65,6 +65,19 @@ void ShaderCache::OnCacheInvalidation(VAddr addr, size_t size) {
     InvalidatePagesInRegion(addr, size);
 }
 
+void ShaderCache::DropGuestShaders() {
+    std::scoped_lock lock{invalidation_mutex};
+    ClearRejections();
+    for (auto& [page, entries] : invalidation_cache) {
+        InvalidatePageEntries(entries, 0, ~VAddr{0});
+    }
+    RemovePendingShaders();
+    shader_infos.fill(nullptr);
+    for (const size_t id : active_channel_ids) {
+        channel_storage[id].maxwell3d.dirty.flags[VideoCommon::Dirty::Shaders] = true;
+    }
+}
+
 void ShaderCache::SyncGuestHost() {
     std::scoped_lock lock{invalidation_mutex};
     RemovePendingShaders();

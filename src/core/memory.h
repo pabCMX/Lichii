@@ -494,6 +494,9 @@ public:
      */
     void RasterizerMarkRegionCached(Common::ProcessAddress vaddr, u64 size, bool cached);
 
+    /// The guest is stopped and the renderer has released its watches.
+    void ReleaseRasterizerPagesForLoad();
+
     /**
      * Makes the next guest read of each rasterizer cached page in the range take the slow path
      * (fastmem only), so that the read reaches the GPU's reactive flush once.

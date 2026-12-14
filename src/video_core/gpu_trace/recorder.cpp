@@ -501,11 +501,10 @@ void NoteDeviceWrite(DAddr address, u64 size) {
     }
 }
 
-void OnGpuShutdown() {
+void FinishRecording() {
     auto& r = Get();
     std::scoped_lock lock{r.mutex};
     if (r.writer) {
-        LOG_INFO(HW_GPU, "GPU trace: the GPU stopped, ending the recording");
         Finish(r);
     } else if (g_requested) {
         Release(r);

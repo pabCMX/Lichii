@@ -421,7 +421,7 @@ public:
     /// Deletes every cached buffer, after the work that fences still hold. With write_back,
     /// buffer data that only the host GPU has goes to guest memory first. Without it, that data
     /// is given up. A save state calls it before it reads or writes guest memory: after it, no
-    /// cached buffer can write old data to guest memory. Images and shader entries stay.
+    /// cached buffer can write old data to guest memory. A load also drops shader watches.
     /// Returns what guest memory still held placeholders of (Nx2ListIndirect): with write_back
     /// the words land in guest memory, without it they are dropped. Call it on the thread that
     /// owns the rasterizer.

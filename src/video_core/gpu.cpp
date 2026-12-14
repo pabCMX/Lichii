@@ -394,7 +394,10 @@ struct GPU::Impl {
     void NotifyShutdown() {
         gpu_thread.NotifyShutdown();
         // Ends a recording while guest memory and the SMMU it holds references in still exist.
-        VideoCommon::GpuTrace::OnGpuShutdown();
+        if (VideoCommon::GpuTrace::g_recording.load(std::memory_order_relaxed)) {
+            LOG_INFO(HW_GPU, "GPU trace: the GPU stopped, ending the recording");
+        }
+        VideoCommon::GpuTrace::FinishRecording();
         {
             // The GPU threads stopped: no sync operation runs anymore. Guest threads still run
             // until the kernel suspends them, and one waiting for a read's flush (OnCPURead)

@@ -81,10 +81,14 @@ struct MapRestore {
 [[nodiscard]] MapRestore PlanMapRestore(Core::System& system, const MapTables& saved,
                                         std::span<const Common::SaveState::MapRun> host_changed);
 
-/// The first half of the restore, before the game's host page table changes: the GPU unmaps and
-/// then the device unmaps. The pages that the device memory manager keeps for sparse blocks go,
-/// so the maps of the second half write nothing into guest memory.
-void UnmapForRestore(Core::System& system, const MapRestore& restore);
+struct RetiredCaches {
+    VideoCore::ListPlaceholders placeholders;
+    VideoCore::GuestImageStats images;
+};
+
+/// After the fence drain and load checks, release all old watches before the first
+/// map edit. Drop kept sparse writes before the second half installs the saved maps.
+RetiredCaches UnmapForRestore(Core::System& system, const MapRestore& restore);
 
 /// The second half, after the game's host page table is that of the save: the device maps and
 /// then the GPU maps.
@@ -114,11 +118,9 @@ struct ParkedSplits {
 };
 ParkedSplits ParkedSplitsNow(Core::System& system);
 
-/// Deletes the cached buffers (RasterizerInterface::DropGuestBuffers). A save does it with a
-/// write-back, so guest memory has the data that only the host GPU had. A load does it without,
-/// before guest memory is written. Returns what guest memory still held placeholders of: a save
-/// landed the words, a load dropped them.
-VideoCore::ListPlaceholders DropBuffers(Core::System& system, bool write_back);
+/// A save writes GPU data back to guest memory and deletes the cached buffers.
+/// Returns the counts of placeholders replaced by their words.
+VideoCore::ListPlaceholders DropBuffers(Core::System& system);
 
 /// Whether the renderer has the calls of a save state (RasterizerInterface::HasSaveStates).
 /// False without a renderer.
@@ -133,14 +135,11 @@ void DropWaits(Core::System& system);
 /// (RasterizerInterface::FlushGuestImages). Call it after DropBuffers.
 VideoCore::GuestImageStats FlushImages(Core::System& system);
 
-/// A load: no image keeps its contents. Every image goes and is made again from the restored
-/// guest memory at its next use (RasterizerInterface::ReloadGuestImages). Then the native order
-/// marks are those of the save.
-VideoCore::GuestImageStats ReloadImages(Core::System& system);
+/// After Load and InvalidateRestored, install the native order marks of the save.
+void RestoreNativeOrder(Core::System& system);
 
 /// A load wrote these pieces of guest memory (offsets into the backing memory). The caches hear
-/// of each one as of a CPU write: a buffer or shader on such memory is read again. No image
-/// stays: ReloadImages, which the load calls next, deletes every image.
+/// of each one as of a CPU write.
 void InvalidateRestored(Core::System& system,
                         std::span<const Common::SaveState::MemoryRange> restored);
 
