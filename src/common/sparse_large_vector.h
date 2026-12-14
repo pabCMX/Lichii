@@ -157,7 +157,6 @@ public:
         return alloc_size / sizeof(T);
     }
 
-private:
     [[nodiscard]] constexpr bool IsCommittedPage(std::size_t index) const noexcept {
         if (index > alloc_size / sizeof(T)) {
             LOG_CRITICAL(Common_Memory, "Out of bounds access on large vector @ {}", index);
@@ -169,6 +168,7 @@ private:
         return (val >> (page & 63)) & 1;
     }
 
+private:
     constexpr bool CommitPage(std::size_t index) noexcept {
         auto page_index = (index * sizeof(T)) >> HostPageBits;
         auto page = reinterpret_cast<uintptr_t>(base_ptr + index) & HostPageMask;

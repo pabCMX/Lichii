@@ -16,6 +16,7 @@
 #include "video_core/control/channel_state.h"
 #include "video_core/gpu.h"
 #include "video_core/gpu_split.h"
+#include "video_core/gpu_trace/recorder.h"
 #include "video_core/gpu_trace/state.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/host1x/host1x.h"
@@ -178,9 +179,18 @@ MapRestore PlanMapRestore(Core::System& system, const MapTables& saved,
     return restore;
 }
 
-void UnmapForRestore(Core::System& system, const MapRestore& restore) {
-    // On the split's back, as the map changes of the services: an unmap changes the caches.
-    GpuSplit::Get().Run([&system, &restore] {
+RetiredCaches UnmapForRestore(Core::System& system, const MapRestore& restore) {
+    RetiredCaches retired{};
+    GpuSplit::Get().Run([&] {
+        auto& smmu = system.Host1x().MemoryManager();
+        // Watches can survive even when the map diff is empty.
+        GpuSplit::Get().LendRender([&] {
+            auto* const rasterizer = system.GPU().Renderer().ReadRasterizer();
+            retired.placeholders = rasterizer->DropGuestBuffers(false);
+            retired.images = rasterizer->ReloadGuestImages();
+            VideoCommon::GpuTrace::FinishRecording();
+            smmu.ReleaseCachedPagesForLoad();
+        });
         for (const MapRestore::Space& space : restore.spaces) {
             if (Tegra::MemoryManager* const manager = AddressSpace(system, space.id)) {
                 for (const MapRun& run : space.maps.unmap) {
@@ -188,12 +198,12 @@ void UnmapForRestore(Core::System& system, const MapRestore& restore) {
                 }
             }
         }
-        auto& smmu = system.Host1x().MemoryManager();
         for (const MapRun& run : restore.device.unmap) {
             smmu.Unmap(run.address, run.size);
         }
         smmu.ClearKeptPages();
     });
+    return retired;
 }
 
 void MapForRestore(Core::System& system, const MapRestore& restore) {
@@ -221,11 +231,11 @@ void MapForRestore(Core::System& system, const MapRestore& restore) {
     });
 }
 
-VideoCore::ListPlaceholders DropBuffers(Core::System& system, bool write_back) {
+VideoCore::ListPlaceholders DropBuffers(Core::System& system) {
     VideoCore::ListPlaceholders placeholders;
-    GpuSplit::Get().Run([&system, write_back, &placeholders] {
+    GpuSplit::Get().Run([&system, &placeholders] {
         if (auto* rasterizer = system.GPU().Renderer().ReadRasterizer(); rasterizer != nullptr) {
-            placeholders = rasterizer->DropGuestBuffers(write_back);
+            placeholders = rasterizer->DropGuestBuffers(true);
         }
     });
     return placeholders;
