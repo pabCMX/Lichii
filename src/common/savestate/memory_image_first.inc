@@ -127,13 +127,11 @@ RoundResult PrefillRound(MemoryStore& store, std::span<const Piece> span, const 
         u64 pages{}, zero{}, fresh{}, shared{}, resident{}, given_back{}, kept{}, blocks{};
         u64 churn{};
         Clock::duration work{}, pace{};
-        /// The last sample had enough free RAM to keep the pages with data that the pass read.
-        bool keep_data{true};
     };
     std::vector<Worker> work(threads);
     std::atomic<size_t> next{0};
     std::atomic<bool> low_ram{false};
-    const auto EnoughRam = [&](Worker& worker) {
+    const auto EnoughRam = [&] {
         const u64 available = Common::GetAvailablePhysicalMemory().value_or(0);
         const u64 used = Common::GetProcessMemoryUsage().working_set;
         u64 lowest = ram.available_min.load(std::memory_order_relaxed);
@@ -143,7 +141,6 @@ RoundResult PrefillRound(MemoryStore& store, std::span<const Piece> span, const 
         u64 highest = ram.working_set_max.load(std::memory_order_relaxed);
         while (used > highest && !ram.working_set_max.compare_exchange_weak(highest, used)) {
         }
-        worker.keep_data = available != 0 && available >= options.keep_data_available_bytes;
         return available == 0 || available >= options.min_available_bytes;
     };
     const auto give_way = [&] {
@@ -155,7 +152,7 @@ RoundResult PrefillRound(MemoryStore& store, std::span<const Piece> span, const 
         EnterBackgroundMode();
         Worker& worker = work[worker_index];
         while (!give_way()) {
-            if (worker.blocks % 64 == 0 && !EnoughRam(worker)) {
+            if (worker.blocks % 64 == 0 && !EnoughRam()) {
                 low_ram.store(true);
                 break;
             }
@@ -218,10 +215,11 @@ RoundResult PrefillRound(MemoryStore& store, std::span<const Piece> span, const 
             // The read brought pages into the working set that were not there. The zero pages
             // among them leave it at once: each took RAM of its own. The pages with data stay, as
             // after a save, so that the first save reads them with no page fault. A page that a
-            // view of the game holds shares its RAM with that view. Under the free RAM of
-            // keep_data_available_bytes they leave it too.
+            // view of the game holds shares its RAM with that view. A page with data that left
+            // the working set would go to the modified list, which is not free RAM, and the next
+            // pass would read it back.
             const u64 brought = ~resident & all;
-            const u64 give_back = brought & (worker.keep_data ? zero_bits : all);
+            const u64 give_back = brought & zero_bits;
             worker.given_back += LeaveWorkingSet(base + piece.offset, give_back);
             worker.kept += static_cast<u64>(std::popcount(brought & ~give_back));
             if (fresh_in_block != 0) {

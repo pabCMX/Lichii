@@ -41,9 +41,6 @@ struct PrefillOptions {
     u64 min_free_bytes{u64{12} << 30};
     /// The pass stops when the system has less free RAM (it looks every 64 blocks).
     u64 min_available_bytes{u64{1} << 30};
-    /// Under this free RAM the pages with data that the pass brought into the working set leave
-    /// it again, as the zero pages always do.
-    u64 keep_data_available_bytes{u64{2} << 30};
     /// Names the tables of the pass. The tables of other passes go at the end of a whole pass.
     u32 pass{1};
     /// When not empty: one word for each 4 KiB page of the backing memory (index offset / 4096),
