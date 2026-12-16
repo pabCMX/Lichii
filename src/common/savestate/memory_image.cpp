@@ -2829,7 +2829,7 @@ bool MemoryStore::CleanUp(std::stop_token stop) {
             return false;
         }
     }
-    for (auto& [id, frame] : frames) {
+    for (auto& [frame_id, frame] : frames) {
         frame.live = false;
     }
     for (const auto& path : tables) {

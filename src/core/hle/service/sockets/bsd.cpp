@@ -606,10 +606,10 @@ public:
         if (args.size() < size || std::memcmp(args.data(), request.pollfds.data(), size) != 0) {
             return {};
         }
-        auto& thread = ctx.GetThread();
+        auto& caller = ctx.GetThread();
         std::vector<u8> bytes(words.size_bytes() + size);
-        if (!thread.GetOwnerProcess()->GetMemory().ReadBlockUnsafe(
-                thread.GetTlsAddress(), bytes.data(), words.size_bytes()) ||
+        if (!caller.GetOwnerProcess()->GetMemory().ReadBlockUnsafe(
+                caller.GetTlsAddress(), bytes.data(), words.size_bytes()) ||
             std::memcmp(bytes.data(), words.data(), words.size_bytes()) != 0) {
             return {};
         }
