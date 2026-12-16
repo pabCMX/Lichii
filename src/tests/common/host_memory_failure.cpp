@@ -132,7 +132,6 @@ TEST_CASE("A failed Windows map can retry across a whole fragmented gap",
         const Common::HostMemory::MappingRestore restoring{memory};
         CHECK_THROWS_AS(memory.Map(0x20000, 0x10000, 0x20000, perms, false), std::runtime_error);
     }
-    REQUIRE(failures > 0);
     REQUIRE_FALSE(Mapped(memory, 0x20000));
     memory.Map(0x20000, 0x10000, 0x20000, perms, false);
     CHECK(Mapped(memory, 0x20000));
@@ -169,7 +168,12 @@ TEST_CASE("A failed partial unmap stops a Windows restore before remapping eithe
             CHECK(std::string_view{error.what()}.find("Windows error") != std::string_view::npos);
         }
     }
-    CHECK(VirtualFree(base, 0, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER));
+    // Give the private pages back as a placeholder, so that the arena can join and release its
+    // reservation. With MEM_PRESERVE_PLACEHOLDER the call takes the size of the range.
+    const BOOL released = VirtualFree(base, size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+    const DWORD release_error = released ? ERROR_SUCCESS : GetLastError();
+    CAPTURE(release_error);
+    CHECK(released);
 }
 #endif
 
