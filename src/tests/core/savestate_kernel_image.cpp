@@ -61,6 +61,13 @@
 #include "tests/core/savestate_census.h"
 #include "tests/core/system_test_context.h"
 
+#ifdef _WIN32
+#undef CreateEvent
+#undef CreateService
+#undef GetObject
+#undef SendMessage
+#endif
+
 namespace {
 
 /// A machine with a kernel and no game. `heap_space`: its game process is made from the
