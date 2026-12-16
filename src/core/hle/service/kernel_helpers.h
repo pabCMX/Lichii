@@ -35,6 +35,8 @@ public:
     Kernel::KEvent* CreateEvent(std::string&& name);
 
     void CloseEvent(Kernel::KEvent* event);
+    /// A load replaced the slab and its reference counts. Only the host names remain.
+    static void ForgetEvent(const Kernel::KEvent* event, const Kernel::KReadableEvent* readable);
 
     /// Name an event was created with (debugger handle listing); empty when unknown.
     static std::string GetEventName(const Kernel::KEvent* event);
@@ -96,5 +98,8 @@ void AdoptDebugEventIdentity(const Kernel::KReadableEvent* event, std::string_vi
 
 /// A new boot has no named events and counts from zero.
 void ResetDebugEventNames();
+
+/// Identifies one run of the event name counters.
+std::string DebugEventEpoch();
 
 } // namespace Service::KernelHelpers

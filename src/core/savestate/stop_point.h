@@ -6,10 +6,13 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <exception>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -47,6 +50,14 @@ struct StopOptions {
     /// channel waits for a release that only the game owes (Tegra::IsCarriedWait): the state
     /// carries such waits. The GPU state can be saved only then.
     bool gpu_boundary{};
+    /// Drain fences and check all game waits while the stop can still retry.
+    bool saving{};
+
+    // The file save used to drain after the stop. Keep its full allowance on
+    // the first drain. A retry and a carried wait share the stop deadline.
+    [[nodiscard]] std::chrono::steady_clock::time_point FenceDeadline(
+        std::chrono::steady_clock::time_point now, std::chrono::steady_clock::time_point stop,
+        bool first, bool carried) const;
 };
 
 struct AttemptRecord {
@@ -112,6 +123,27 @@ struct StopReport {
     static constexpr size_t MaxAttemptRecords = 256;
 };
 
+/// The GPU thread serves jobs at the stop boundary until the caller releases it.
+class GpuHold {
+public:
+    void Serve(bool ready = true, std::exception_ptr failure = {});
+    [[nodiscard]] bool WaitUntil(std::chrono::steady_clock::time_point deadline);
+    void Run(std::function<void()> func);
+    /// A timed out drain stays with the GPU thread. The callback must own its inputs.
+    [[nodiscard]] bool DrainUntil(std::function<bool()> drain,
+                                  std::chrono::steady_clock::time_point deadline);
+    void Release();
+
+private:
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::exception_ptr arrival_error;
+    std::optional<bool> boundary_ready;
+    bool release{};
+    std::future<bool> Submit(std::function<bool()> job);
+    std::deque<std::packaged_task<bool()>> jobs;
+};
+
 /// Stops the emulated machine at a stop point:
 /// the game's threads are suspended, every service loop holds at the gate, the GPU thread has
 /// done all queued work and waits, and core timing is paused. The destructor lets the machine go
@@ -136,6 +168,7 @@ public:
     /// GPU split that is the front thread, and the back is drained: func reaches the rasterizer
     /// through GpuSplit::Run. Returns false when the machine is not stopped.
     bool OnGpuThread(std::function<void()> func);
+    [[nodiscard]] bool DrainFences(std::chrono::steady_clock::time_point deadline);
 
     /// Guest time (CoreTiming::GetGlobalTimeNs) at which the machine stopped. When the stop
     /// ends, guest time goes on from this value, so the game does not see the stop. Valid when
@@ -153,8 +186,8 @@ public:
         return std::exchange(fences_drained, false);
     }
     /// The game's threads stay suspended when the stop ends, and the scheduled timer events
-    /// are dropped. For a load that failed part way: the game's state is damaged then, and
-    /// nothing may run on it.
+    /// are dropped. For a load that failed part way: the game's state is damaged then. A
+    /// later load of a whole state lets the game run again.
     void KeepGameSuspended() {
         keep_game_suspended = true;
     }
@@ -165,15 +198,6 @@ public:
     }
 
 private:
-    struct GpuHold {
-        std::mutex mutex;
-        std::condition_variable changed;
-        bool arrived{};
-        bool release{};
-        std::deque<std::function<void()>> jobs;
-        u64 jobs_done{};
-    };
-
     /// The attempts of the constructor, until a quiet stop, the timeout, or one attempt without
     /// retry.
     void Attempts(std::chrono::steady_clock::time_point deadline);
@@ -181,13 +205,8 @@ private:
     void Release();
     [[nodiscard]] bool SuspendGame(std::chrono::steady_clock::time_point deadline);
     [[nodiscard]] bool HoldGpu(std::chrono::steady_clock::time_point deadline);
-    /// Runs func on the held GPU thread and waits for it. HoldGpu must have succeeded.
-    void RunOnHold(std::function<void()> func);
     [[nodiscard]] bool FinishCalls(std::chrono::steady_clock::time_point deadline);
-    /// True when the thread does not wait, or waits in the wait that its call is for. For a
-    /// thread that FinishCalls ran, with the machine stopped.
-    [[nodiscard]] bool RanWaitIsRebuilt(Kernel::KThread& thread);
-    /// RanWaitIsRebuilt for every thread that FinishCalls ran in this stop. With add_problems
+    /// WaitIsRebuilt for every thread that FinishCalls ran in this stop. With add_problems
     /// it adds a problem for each one that fails.
     [[nodiscard]] bool RanWaitsRebuilt(bool add_problems);
     void ListThreads();
@@ -198,6 +217,11 @@ private:
     void KeepRecord();
 
 public:
+    /// True for a thread outside a wait, or a wait that a load can rebuild.
+    [[nodiscard]] static bool WaitIsRebuilt(Kernel::KernelCore& kernel, Kernel::KProcess& game,
+                                            Kernel::KThread& thread);
+    static void CheckSaveWaits(Kernel::KernelCore& kernel, Kernel::KProcess& game,
+                               std::vector<std::string>& problems);
     /// The threads of a process as they are now. The machine must be stopped.
     [[nodiscard]] static std::vector<ThreadAtStop> ThreadsOf(Kernel::KProcess& process);
 
@@ -237,6 +261,7 @@ private:
     std::vector<u64> ran;
     /// FinishCalls runs: with multicore emulation and a game that was not paused at entry.
     bool finish_calls{};
+    bool drained_once{};
     bool fences_drained{};
     std::chrono::steady_clock::time_point stop_deadline;
     s64 guest_time_ns{};

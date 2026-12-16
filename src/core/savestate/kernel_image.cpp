@@ -20,12 +20,15 @@
 #include "common/savestate/pointer_table.h"
 #include "common/savestate/state_file.h"
 #include "common/scm_rev.h"
+#include "common/scope_exit.h"
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/device_memory.h"
 #include "core/hle/kernel/k_event.h"
 #include "core/hle/kernel/k_memory_layout.h"
+#include "core/hle/kernel/k_port.h"
 #include "core/hle/kernel/k_process.h"
+#include "core/hle/kernel/k_session.h"
 #include "core/hle/kernel/k_system_resource.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/kernel.h"
@@ -36,6 +39,7 @@
 #include "core/savestate/pointer_table.h"
 #include "core/savestate/saved_heaps.h"
 #include "core/savestate/service_capture.h"
+#include "core/savestate/stop_point.h"
 #include "core/savestate/thread_rebuild.h"
 #include "core/savestate/timers.h"
 
@@ -268,11 +272,42 @@ struct Mover {
     }
 };
 
+/// A service can create events on demand. Its owning slots must change with the
+/// slab, before a later service restore can fail and leave shutdown to close them.
+struct EventChanges {
+    struct Removed {
+        std::string role;
+        Kernel::KReadableEvent* readable;
+        bool owned{};
+    };
+    std::map<Kernel::KEvent*, Removed> live_only;
+    std::vector<std::pair<Kernel::KEvent**, Kernel::KEvent*>> updates;
+
+    /// The slot takes the event that the file has there, at its place in this machine.
+    bool Plan(Kernel::KEvent*& owner, u64 saved, Mover& mover) {
+        auto* const target = reinterpret_cast<Kernel::KEvent*>(
+            saved ? mover.Move(saved, false, false).value_or(0) : 0);
+        if (saved && !target) {
+            return false;
+        }
+        if (const auto it = live_only.find(owner); it != live_only.end()) {
+            // Two slots cannot own one event.
+            if (std::exchange(it->second.owned, true)) {
+                return false;
+            }
+        }
+        if (owner != target) {
+            updates.emplace_back(&owner, target);
+        }
+        return true;
+    }
+};
+
 /// Reads the entries of a file into this machine's list, in order.
 struct Reader final : CaptureVisitor {
     Reader(const std::vector<SavedEntry>& entries_, std::span<const u8> bytes_, Mover& mover_,
-           const KernelScan& scan_)
-        : entries{entries_}, bytes{bytes_}, mover{mover_}, scan{scan_} {}
+           const KernelScan& scan_, PreparedHostState& prepared_)
+        : entries{entries_}, bytes{bytes_}, mover{mover_}, scan{scan_}, prepared{prepared_} {}
 
     /// The next entry, when it has the form, the size and the name that this machine's list
     /// asks for.
@@ -334,6 +369,18 @@ struct Reader final : CaptureVisitor {
         if (dry) {
             return;
         }
+        if (undo) {
+            if (closed) {
+                // Dynamic pages can be large. They have no host members and the load
+                // does not consult them until after the kernel lists are in place.
+                pending.push_back({target, source, hosts, size});
+                ++raw;
+                return;
+            }
+            undo->emplace_back([target, saved = std::vector<u8>(target, target + size)] {
+                std::memcpy(target, saved.data(), saved.size());
+            });
+        }
         // The words that the saving process marked as host pointers and that no anchor gives a
         // value for, with this machine's own word at each.
         std::vector<size_t> unanchored;
@@ -393,12 +440,35 @@ struct Reader final : CaptureVisitor {
     void Value(void* data, size_t size) override {
         if (const SavedEntry* const entry = Next(SavedEntry::Form::Value, size);
             entry != nullptr && !dry) {
-            std::memcpy(data, bytes.data() + entry->at, size);
+            if (undo) {
+                pending.push_back({static_cast<u8*>(data), bytes.data() + entry->at, nullptr, size});
+            } else {
+                std::memcpy(data, bytes.data() + entry->at, size);
+            }
             ++values;
         }
     }
     void Pointers(const PointerList& list) override {
         const SavedEntry* const entry = Next(SavedEntry::Form::Pointers, std::nullopt);
+        if (entry && !list.owned_events.empty()) {
+            if (dry) {
+                if (!events || entry->size != list.owned_events.size()) {
+                    error = "the service event array has a different size";
+                    return;
+                }
+                for (size_t i = 0; i < entry->size; ++i) {
+                    const u64 saved = WordAt(bytes.data() + entry->at + i * sizeof(u64));
+                    if (!events->Plan(list.owned_events[i], saved, mover)) {
+                        error = fmt::format("entry {} has another owner for event {}", next - 1, i);
+                        return;
+                    }
+                }
+            } else {
+                pointers_from_file += entry->size;
+                ++lists;
+            }
+            return;
+        }
         if (entry == nullptr || dry) {
             // The check walk does not compare the count of a list: it can follow state that
             // an entry before it sets at the real load (nx2:gsv makes its backings from a
@@ -463,7 +533,24 @@ struct Reader final : CaptureVisitor {
         }
         const auto start = Clock::now();
         const std::span<const u8> of_file = bytes.subspan(entry->at, entry->size);
-        const bool fits = dry ? !value.fits || value.fits(of_file) : value.set(of_file);
+        bool fits{};
+        if (value.prepare) {
+            auto& step = prepared.steps[next - 1];
+            if (dry && !step) {
+                try {
+                    step = value.prepare(of_file);
+                } catch (const std::exception& e) {
+                    error = fmt::format("entry {} ({}): {}", next - 1, current, e.what());
+                    return;
+                }
+            }
+            fits = static_cast<bool>(step);
+            if (!dry && fits) {
+                std::exchange(step, {})();
+            }
+        } else {
+            fits = dry ? !value.fits || value.fits(of_file) : value.set(of_file);
+        }
         packed_ms += MsSince(start);
         if (!fits) {
             error = fmt::format("entry {} of the list ({}): the file's {} bytes are not a value "
@@ -499,6 +586,7 @@ struct Reader final : CaptureVisitor {
     std::span<const u8> bytes;
     Mover& mover;
     const KernelScan& scan;
+    PreparedHostState& prepared;
     size_t next{};
     std::string error;
     u64 raw{}, values{}, lists{}, packed{};
@@ -513,6 +601,32 @@ struct Reader final : CaptureVisitor {
     /// The name of the next entry, when the capture gave one, and that of the entry in work.
     std::string name;
     std::string current;
+    EventChanges* events{};
+    HostCapture::Undo* undo{};
+    struct PendingBlock {
+        u8* target;
+        const u8* source;
+        const u8* hosts;
+        size_t size;
+    };
+    std::vector<PendingBlock> pending;
+
+    // The kernel's page buffers and bitmaps have stable addresses. No allocations here.
+    void CommitBuffers() noexcept {
+        for (const auto& [target, source, hosts, size] : pending) {
+            size_t at = 0;
+            if (hosts) {
+                for (; at + sizeof(u64) <= size; at += sizeof(u64)) {
+                    const u64 value = WordAt(source + at);
+                    const auto moved = mover.MoveRaw(value, hosts[at / sizeof(u64)] != 0);
+                    PutWord(target + at, moved.value_or(value));
+                }
+            }
+            std::memcpy(target + at, source + at, size - at);
+        }
+        undo = nullptr;
+    }
+
     /// Only the checks: nothing of the machine changes. A load walks the list this way first,
     /// so a file whose list does not fit this machine's is refused before the first change.
     bool dry{};
@@ -629,11 +743,8 @@ struct NamedSlots final : CaptureVisitor {
         if (word < begin || (word - begin) / object_size >= named.size()) {
             return;
         }
-        // Where the readable event is in an event. Nothing is read.
-        auto* const first = reinterpret_cast<Kernel::KEvent*>(begin);
-        const u64 readable =
-            reinterpret_cast<u64>(std::addressof(first->GetReadableEvent())) - begin;
-        if (const u64 inside = (word - begin) % object_size; inside == 0 || inside == readable) {
+        const u64 inside = (word - begin) % object_size;
+        if (inside == 0 || Kernel::KEvent::IsWaitObjectOffset(inside)) {
             named[(word - begin) / object_size] = true;
         }
     }
@@ -783,7 +894,20 @@ nlohmann::json SaveKernelImageAtStop(System& system, const std::filesystem::path
         steps[name] = MsSince(step_start);
         step_start = Clock::now();
     };
+    if (auto* game = system.Kernel().ApplicationProcess()) {
+        Kernel::KScopedLightLock lock{game->GetListLock()};
+        for (auto& thread : game->GetThreadList()) {
+            if (!StopPoint::WaitIsRebuilt(system.Kernel(), *game, thread)) {
+                return {{"error", fmt::format("cannot restore the wait of thread {} in call {:#x}",
+                                              thread.GetThreadId(), thread.GetCurrentSvcPlusOne() - 1)},
+                        {"moment", true}};
+            }
+        }
+    }
     const KernelScan scan = ScanKernelObjects(system);
+    if (!scan.exe_size) {
+        return {{"error", "cannot locate the emulator module"}, {"moment", true}};
+    }
     std::vector<u8> slabs;
     json heaps = SavedHeapsToJson(scan, slabs);
     step_done("scan");
@@ -804,9 +928,9 @@ nlohmann::json SaveKernelImageAtStop(System& system, const std::filesystem::path
         HostCapture capture{writer};
         system.Kernel().CaptureHostState(capture);
     }
-    // The list of the services follows the kernel's. A machine with no game has no services.
+    // The list of registered services follows the kernel's.
     const size_t kernel_entries = writer.entries.size();
-    if (system.IsPoweredOn()) {
+    {
         HostCapture capture{writer};
         CaptureServices(system, capture);
     }
@@ -832,7 +956,24 @@ nlohmann::json SaveKernelImageAtStop(System& system, const std::filesystem::path
                            {"what", entry.what}});
     }
     const Roles roles = ObjectRoles(system, scan);
-    const json layout{{"guest_base", Hex(scan.ranges.guest_base)},
+    std::map<size_t, std::vector<size_t>> startup;
+    for (const auto& heap : scan.heaps) {
+        if (std::string_view{heap.info.name} != "KThread") {
+            continue;
+        }
+        const auto& info = heap.info;
+        for (const auto& [slot, role] : roles.at("KThread")) {
+            const auto* thread = reinterpret_cast<const Kernel::KThread*>(
+                info.start + slot * info.object_size);
+            for (const auto* child : thread->PendingStartedThreads()) {
+                startup[slot].push_back((reinterpret_cast<u64>(child) - info.start) /
+                                        info.object_size);
+            }
+        }
+    }
+    const json layout{{"startup", startup},
+                      {"event_epoch", Service::KernelHelpers::DebugEventEpoch()},
+                      {"guest_base", Hex(scan.ranges.guest_base)},
                       {"guest_size", scan.ranges.guest_size},
                       {"arena_base", Hex(scan.ranges.arena_base)},
                       {"arena_size", scan.ranges.arena_size},
@@ -846,6 +987,7 @@ nlohmann::json SaveKernelImageAtStop(System& system, const std::filesystem::path
                       {"guest_time_ns", guest_time_ns},
                       {"linear_offset", Hex(LinearOffset(system))},
                       {"game_layout", GameLayout(system)},
+                      {"application_build_id", system.GetApplicationProcessBuildID()},
                       {"kernel_entries", kernel_entries},
                       {"roles", roles}};
     const std::string layout_text = layout.dump();
@@ -882,7 +1024,24 @@ nlohmann::json SaveKernelImageAtStop(System& system, const std::filesystem::path
             {"raw_words_asked", writer.words_asked},
             {"step_ms", std::move(steps)},
             {"anchors", named.anchors.size()},
-            {"events_with_a_repeated_name", RepeatedNames(roles)}};
+            {"events_with_a_repeated_name", json::array()}};
+}
+
+std::string KernelImageFile::CheckIdentity(const System& system) const {
+    if (file.identity.emulator_build != Common::g_scm_rev) {
+        return fmt::format("the file is of the build {}, this is {}", file.identity.emulator_build,
+                           Common::g_scm_rev);
+    }
+    const u64 program_id = system.GetApplicationProcessProgramID();
+    if (file.identity.program_id != program_id) {
+        return fmt::format("the file is of the game {:016X}, this is {:016X}",
+                           file.identity.program_id, program_id);
+    }
+    if (!layout.contains("application_build_id") ||
+        layout.at("application_build_id") != json(system.GetApplicationProcessBuildID())) {
+        return "the game executable differs from the saved build";
+    }
+    return {};
 }
 
 std::optional<KernelImageFile> ReadKernelImage(const std::filesystem::path& path,
@@ -930,7 +1089,11 @@ nlohmann::json LoadKernelImageAtStop(System& system, const std::filesystem::path
 nlohmann::json LoadKernelImageAtStop(System& system, const KernelImageFile& image,
                                      s64 guest_time_ns,
                                      Common::SaveState::MemoryStoreLock* memory_image,
-                                     bool check_only, Common::SaveState::Progress* progress) {
+                                     bool check_only, Common::SaveState::Progress* progress,
+                                     const ThreadRebuilder& rebuild,
+                                     PreparedHostState* prepared) {
+    PreparedHostState local;
+    auto& resources = prepared ? *prepared : local;
     // Where the time of the call goes, in ms: each step since the step before it.
     json steps = json::object();
     auto step_start = Clock::now();
@@ -941,16 +1104,8 @@ nlohmann::json LoadKernelImageAtStop(System& system, const KernelImageFile& imag
     const Common::SaveState::StateFile* const file = std::addressof(image.file);
     const auto* const slab_chunk = file->Find("kernel_slabs");
     const auto* const entry_chunk = file->Find("kernel_entries");
-    if (file->identity.emulator_build != Common::g_scm_rev) {
-        return {{"error", fmt::format("the file is of the build {}, this is {}",
-                                      file->identity.emulator_build, Common::g_scm_rev)}};
-    }
-    if (const u64 program_id = system.ApplicationProcess() != nullptr
-                                   ? system.GetApplicationProcessProgramID()
-                                   : 0;
-        file->identity.program_id != program_id) {
-        return {{"error", fmt::format("the file is of the game {:016X}, this is {:016X}",
-                                      file->identity.program_id, program_id)}};
+    if (const auto error = image.CheckIdentity(system); !error.empty()) {
+        return {{"error", error}};
     }
 
     // The layout is data of a file: nothing of it is used before it is checked.
@@ -970,7 +1125,6 @@ nlohmann::json LoadKernelImageAtStop(System& system, const KernelImageFile& imag
     Roles file_roles;
     try {
         const json& layout = image.layout;
-        wait_lists = layout.at("wait_lists");
         host_map = layout.at("host_map");
         file_guest_time_ns = layout.at("guest_time_ns").get<s64>();
         file_kernel_entries = layout.at("kernel_entries").get<u64>();
@@ -1027,7 +1181,7 @@ nlohmann::json LoadKernelImageAtStop(System& system, const KernelImageFile& imag
         return {{"error", fmt::format("the file's layout cannot be read: {}", e.what())}};
     }
     step_done("parse");
-    if (mover.saved.guest.guest_size != mover.now.guest.guest_size ||
+    if (!mover.now.exe_size || mover.saved.guest.guest_size != mover.now.guest.guest_size ||
         mover.saved.exe_size != mover.now.exe_size) {
         return {{"error", "guest memory or the module has another size than in the file"}};
     }
@@ -1044,7 +1198,11 @@ nlohmann::json LoadKernelImageAtStop(System& system, const KernelImageFile& imag
     if (heaps.size() != scan.heaps.size()) {
         return {{"error", "this machine has another number of slab heaps than the file"}};
     }
+    std::set<std::string_view> seen_heaps;
     for (const SavedHeap& heap : heaps) {
+        if (!seen_heaps.insert(heap.name).second) {
+            return {{"error", fmt::format("the file repeats the heap {}", heap.name)}};
+        }
         if (const std::string problem =
                 HeapProblem(heap, slab_chunk->bytes.size(), mover.saved.guest.guest_size);
             !problem.empty()) {
@@ -1093,9 +1251,8 @@ nlohmann::json LoadKernelImageAtStop(System& system, const KernelImageFile& imag
     std::map<std::string, std::vector<u32>> places;
     // The roles that one side alone has, with the class.
     json only_file = json::array(), only_own = json::array();
-    // The events that one side alone has and that a host object of its state list names.
     json events_that_come = json::array(), events_that_go = json::array();
-    std::vector<Kernel::KEvent*> events_to_forget;
+    EventChanges events;
     // The events that come, by their slot in the file.
     std::map<size_t, std::string> events_to_name;
     const Roles own_roles = ObjectRoles(system, scan);
@@ -1129,17 +1286,18 @@ nlohmann::json LoadKernelImageAtStop(System& system, const KernelImageFile& imag
         }
         // An event that one side alone has is no fault when a host object of the state list
         // names it: a service made it when the game asked for it (nx2:gpu makes the event of
-        // an id at the first request for it), and the service's pointer comes from the file.
-        // So the event of the file has its owner here, and this machine's event has none left.
+        // an id at the first request for it, nx2:vi2 makes its frame wait event at the first
+        // wait), and the service's pointer comes from the file. So the event of the file has
+        // its owner here, and this machine's event has none left.
         const HeapScan& own_heap = scan.heaps[heap_now.at(heap.name)];
         NamedSlots own_named{own_heap.info.start, heap.object_size, heap.slot_count, scan.ranges};
         NamedSlots file_named{mover.saved.guest.guest_base + heap.offset, heap.object_size,
                               heap.slot_count, scan.ranges};
-        if (!is_thread && (!file_alone.empty() || !own_alone.empty())) {
-            if (system.IsPoweredOn()) {
-                HostCapture capture{own_named};
-                CaptureServices(system, capture);
-            }
+        if (!is_thread && !own_alone.empty()) {
+            HostCapture capture{own_named};
+            CaptureServices(system, capture);
+        }
+        if (!is_thread && !file_alone.empty()) {
             for (size_t index = file_kernel_entries; index < entries.size(); ++index) {
                 const SavedEntry& entry = entries[index];
                 if (entry.form == SavedEntry::Form::Raw) {
@@ -1164,13 +1322,14 @@ nlohmann::json LoadKernelImageAtStop(System& system, const KernelImageFile& imag
             }
         }
         for (const std::string& role : own_alone) {
-            if (const size_t slot = slot_of(own->second, role); own_named.named[slot]) {
-                events_that_go.push_back(role);
-                events_to_forget.push_back(reinterpret_cast<Kernel::KEvent*>(
-                    own_heap.info.start + slot * heap.object_size));
-            } else {
+            const auto slot = slot_of(own->second, role);
+            if (is_thread || !own_named.named[slot]) {
                 only_own.push_back(fmt::format("{} {}", heap.name, role));
+                continue;
             }
+            auto* event = reinterpret_cast<Kernel::KEvent*>(
+                own_heap.info.start + slot * heap.object_size);
+            events.live_only.emplace(event, EventChanges::Removed{role, &event->GetReadableEvent()});
         }
         if (!found->empty()) {
             places[heap.name] = *found;
@@ -1185,6 +1344,17 @@ nlohmann::json LoadKernelImageAtStop(System& system, const KernelImageFile& imag
             repeated.push_back(std::move(role));
         }
     }
+    // The creation number is stable within one run of the name counters.
+    // Reusing a slot or restarting the game must not exchange two owners.
+    if (!repeated.empty() && image.layout.contains("event_epoch") &&
+        image.layout.at("event_epoch") == Service::KernelHelpers::DebugEventEpoch()) {
+        const auto& saved = file_roles.at("KEvent");
+        const auto& live = own_roles.at("KEvent");
+        std::erase_if(repeated, [&](const std::string& role) {
+            const auto it = std::ranges::find(saved, role, &Roles::mapped_type::value_type::second);
+            return it != saved.end() && live.contains(it->first) && live.at(it->first) == role;
+        });
+    }
     const bool one_sided = !only_file.empty() || !only_own.empty();
     if (one_sided || !repeated.empty()) {
         return {{"error",
@@ -1195,11 +1365,117 @@ nlohmann::json LoadKernelImageAtStop(System& system, const KernelImageFile& imag
                 {"only_in_this_machine", std::move(only_own)},
                 {"events_with_a_repeated_name", std::move(repeated)}};
     }
+    // Resolve the file's wait lists before any slab changes. Event, port and session
+    // handles name a synchronization object inside the slab object.
+    const auto live_slot = [&heaps](u64 offset) -> const SavedHeap* {
+        for (const auto& heap : heaps) {
+            const u64 slot = (offset - heap.offset) / heap.object_size;
+            if (slot < heap.slot_count && heap.free[slot] == '0') {
+                return &heap;
+            }
+        }
+        return nullptr;
+    };
+    const auto is_wait_object = [&](u64 offset) {
+        const auto* heap = live_slot(offset);
+        if (!heap) {
+            return false;
+        }
+        const u64 within = (offset - heap->offset) % heap->object_size;
+        if (heap->name == "KEvent") {
+            return Kernel::KEvent::IsWaitObjectOffset(within);
+        }
+        if (heap->name == "KPort") {
+            return Kernel::KPort::IsWaitObjectOffset(within);
+        }
+        if (heap->name == "KSession") {
+            return Kernel::KSession::IsWaitObjectOffset(within);
+        }
+        return within == 0 && (heap->name == "KThread" || heap->name == "KProcess");
+    };
+    const auto& thread_heap = *std::ranges::find(heaps, "KThread", &SavedHeap::name);
+    const auto& thread_roles = file_roles.at("KThread");
+    std::multiset<std::pair<u64, u64>> expected_waits;
+    std::vector<u64> targets;
+    for (const auto& [slot, role] : thread_roles) {
+        if (!GameRole(role)) {
+            continue;
+        }
+        const u64 at = slot * thread_heap.object_size;
+        const auto* data = slab_chunk->bytes.data() + thread_heap.bytes_at + at;
+        if (!Kernel::KThread::ReadWaitObjects(data, targets)) {
+            return {{"error", "the file has an invalid wait object count"}};
+        }
+        for (const auto target : targets) {
+            expected_waits.emplace(target - mover.saved.guest.guest_base, thread_heap.offset + at);
+        }
+    }
+    try {
+        std::set<u64> objects;
+        for (const auto& list : image.layout.at("wait_lists").get_ref<const json::array_t&>()) {
+            const u64 object = FromHex(list.at("object"));
+            if (Hex(object) != list.at("object").get_ref<const std::string&>() ||
+                !is_wait_object(object) || !objects.insert(object).second) {
+                return {{"error", "the file has an invalid or duplicate wait object"}};
+            }
+            json threads = json::array();
+            for (const auto& item : list.at("threads").get_ref<const json::array_t&>()) {
+                const u64 thread = FromHex(item);
+                const auto* heap = live_slot(thread);
+                if (Hex(thread) != item.get_ref<const std::string&>() || !heap ||
+                    heap->name != "KThread" || (thread - heap->offset) % heap->object_size != 0) {
+                    return {{"error", "the file has an invalid waiting thread"}};
+                }
+                const auto found = expected_waits.find({object, thread});
+                if (found == expected_waits.end()) {
+                    return {{"error", "the listed thread does not wait on this object"}};
+                }
+                expected_waits.erase(found);
+                threads.push_back(Hex(mover.Place(thread)));
+            }
+            if (threads.empty()) {
+                return {{"error", "the file has an empty wait list"}};
+            }
+            wait_lists.push_back({{"object", Hex(mover.Place(object))},
+                                  {"threads", std::move(threads)}});
+        }
+    } catch (const std::exception& e) {
+        return {{"error", fmt::format("the file's wait lists cannot be read: {}", e.what())}};
+    }
+    if (!expected_waits.empty()) {
+        return {{"error", "a waiting thread is absent from its object's wait list"}};
+    }
     // The slot of this machine for a slot of the file.
     const auto place_of = [&places](const SavedHeap& heap, size_t slot) {
         const auto it = places.find(heap.name);
         return it != places.end() ? size_t{it->second[slot]} : slot;
     };
+
+    std::map<size_t, std::vector<Kernel::KThread*>> startup;
+    try {
+        const auto& threads = thread_heap;
+        const auto& roles = thread_roles;
+        const auto& records = image.layout.at("startup").get_ref<const json::array_t&>();
+        std::set<size_t> children;
+        for (const auto& record : records) {
+            const auto parent = record.at(0).get<size_t>();
+            if (!roles.contains(parent) || startup.contains(place_of(threads, parent))) {
+                return {{"error", "invalid parent in the startup list"}};
+            }
+            auto& restored = startup[place_of(threads, parent)];
+            for (const auto& item : record.at(1).get_ref<const json::array_t&>()) {
+                const auto child = item.get<size_t>();
+                if (parent == child || !roles.contains(child) || !children.insert(child).second) {
+                    return {{"error", "invalid child in the startup list"}};
+                }
+                restored.push_back(reinterpret_cast<Kernel::KThread*>(
+                    scan.ranges.guest_base + threads.offset +
+                    place_of(threads, child) * threads.object_size));
+            }
+        }
+    } catch (const std::exception& e) {
+        return {{"error", fmt::format("the startup list cannot be read: {}", e.what())}};
+    }
 
     // The members of kernel objects that belong to the host process (a fiber, a host page
     // table, a vector): the file has the saving process's bytes there. An object that this
@@ -1303,7 +1579,7 @@ nlohmann::json LoadKernelImageAtStop(System& system, const KernelImageFile& imag
         };
         live_slots("KEvent", [&](size_t, u64 address) {
             auto* const event = reinterpret_cast<Kernel::KEvent*>(address);
-            if (std::ranges::find(events_to_forget, event) == events_to_forget.end()) {
+            if (!events.live_only.contains(event)) {
                 keep_waits(std::addressof(event->GetReadableEvent()));
             }
         });
@@ -1311,8 +1587,7 @@ nlohmann::json LoadKernelImageAtStop(System& system, const KernelImageFile& imag
             keep_waits(reinterpret_cast<Kernel::KProcess*>(address));
         });
         // A wait is put back whole or not at all: its queue takes the thread's node out of the
-        // list of every object of the wait. A wait with an object of another class, or with an
-        // event that goes at this load, stays as the load leaves it.
+        // list of every object of the wait. A wait with another class stays as the load leaves it.
         std::erase_if(kept_queues, [&handled](const auto& item) {
             return item.second == nullptr ||
                    !std::ranges::all_of(
@@ -1336,8 +1611,9 @@ nlohmann::json LoadKernelImageAtStop(System& system, const KernelImageFile& imag
     // Check each entry's type, size, name and packed data before changing guest memory
     // or kernel objects. Open service sessions can differ between boots.
     {
-        Reader check{entries, entry_chunk->bytes, mover, scan};
+        Reader check{entries, entry_chunk->bytes, mover, scan, resources};
         check.dry = true;
+        check.events = &events;
         {
             HostCapture capture{check};
             system.Kernel().CaptureHostState(capture);
@@ -1347,7 +1623,7 @@ nlohmann::json LoadKernelImageAtStop(System& system, const KernelImageFile& imag
                                       "has {}",
                                       file_kernel_entries, check.next);
         }
-        if (check.error.empty() && system.IsPoweredOn()) {
+        if (check.error.empty()) {
             HostCapture capture{check};
             CaptureServices(system, capture);
         }
@@ -1358,6 +1634,24 @@ nlohmann::json LoadKernelImageAtStop(System& system, const KernelImageFile& imag
         if (!check.error.empty()) {
             return {{"error", check.error}};
         }
+        // The gate holds each service loop outside its kernel waits. A waiter that is not
+        // the game's would keep a list node in a slot that the load frees.
+        for (const auto& [event, removed] : events.live_only) {
+            const auto waiters = removed.readable->WaitNodes();
+            const bool host_wait = std::ranges::any_of(waiters, [&](const auto* node) {
+                return node->thread->GetOwnerProcess() != system.Kernel().ApplicationProcess();
+            });
+            if (host_wait) {
+                only_own.push_back("KEvent " + removed.role);
+            } else {
+                events_that_go.push_back(removed.role);
+            }
+        }
+        if (!only_own.empty()) {
+            return {{"error", "the file and this machine do not have the same threads and events"},
+                    {"only_in_the_file", std::move(only_file)},
+                    {"only_in_this_machine", std::move(only_own)}};
+        }
         steps["check_walk_packed"] = check.packed_ms;
     }
     step_done("check_walk");
@@ -1366,25 +1660,15 @@ nlohmann::json LoadKernelImageAtStop(System& system, const KernelImageFile& imag
         return {{"checked", true}, {"step_ms", std::move(steps)}};
     }
 
-    // From here on this machine changes. A thread of this machine that the file does not
-    // have gives its host members back.
-    for (Kernel::KThread* thread : threads_that_go) {
-        thread->DetachHostState();
-    }
-    // An event of this machine that the file does not have is gone after the load. Its name
-    // must not stay with its slot.
-    for (Kernel::KEvent* event : events_to_forget) {
-        Service::KernelHelpers::ClearDebugEventName(std::addressof(event->GetReadableEvent()));
-    }
-
-    // Guest memory of the saving boot, as it is. The slab heaps come after it and go over
-    // their part of it.
+    // The kernel image supplies the fixed slabs. Until the memory pass succeeds, shutdown
+    // still needs the live process lists and the host members of their threads.
     json memory_report;
     if (memory_image) {
         Common::SaveState::MemoryImageStats stats;
         std::string image_error;
         if (!memory_image->Restore(reinterpret_cast<u8*>(scan.ranges.guest_base),
-                                   scan.ranges.guest_size, stats, image_error, nullptr, progress)) {
+                                   scan.ranges.guest_size, stats, image_error, nullptr, progress,
+                                   {slab_region_offset, slab_region_size})) {
             return {{"error", fmt::format("the memory image stopped part way: {}. The machine "
                                           "cannot be used any more",
                                           image_error)}};
@@ -1413,6 +1697,32 @@ nlohmann::json LoadKernelImageAtStop(System& system, const KernelImageFile& imag
         std::string field;
     };
     std::vector<HostWord> host_words;
+    // The old stacks and their queue nodes still own their resources. Keep the fixed
+    // kernel objects intact for shutdown if relocation or stack allocation fails.
+    std::vector<KeptMember> previous;
+    for (const auto& heap : scan.heaps) {
+        const auto& info = heap.info;
+        if (info.start - scan.ranges.guest_base - slab_region_offset < slab_region_size) {
+            auto* at = reinterpret_cast<u8*>(info.start);
+            previous.push_back({at, {at, at + info.slot_count * info.object_size}});
+        }
+    }
+    std::vector<std::pair<WaitNode*, WaitNode*>> old_links;
+    std::vector<std::pair<Kernel::KThread*, u64>> released;
+    std::vector<std::pair<Kernel::KThread*, size_t>> restored_threads;
+    HostCapture::Undo undo;
+    auto rollback = SCOPE_GUARD {
+        for (auto it = undo.rbegin(); it != undo.rend(); ++it) {
+            (*it)();
+        }
+        for (const auto& [node, next] : old_links) {
+            node->next = next;
+        }
+        for (const auto& block : previous) {
+            std::memcpy(block.at, block.bytes.data(), block.bytes.size());
+        }
+    };
+
     for (const SavedHeap& heap : heaps) {
         const size_t index = heap_now.at(heap.name);
         const HeapScan& now_heap = scan.heaps[index];
@@ -1432,6 +1742,14 @@ nlohmann::json LoadKernelImageAtStop(System& system, const KernelImageFile& imag
         for (size_t slot = 0; slot < heap.slot_count; ++slot) {
             const u8* const from = source + slot * heap.object_size;
             u8* const to = target + place_of(heap, slot) * heap.object_size;
+            if (heap.name == "KThread" && heap.free[slot] != '0' &&
+                !now_heap.free[place_of(heap, slot)]) {
+                // Keep this live thread until the replacement stacks are ready.
+                const auto word = WordAt(from);
+                released.emplace_back(reinterpret_cast<Kernel::KThread*>(to),
+                                      mover.Move(word, false, false).value_or(word));
+                continue;
+            }
             std::memcpy(to, from, heap.object_size);
             if (heap.free[slot] != '0') {
                 // A free slot starts with the next free slot.
@@ -1494,6 +1812,11 @@ nlohmann::json LoadKernelImageAtStop(System& system, const KernelImageFile& imag
                     set_members[static_cast<const u8*>(at)] = size;
                 });
             }
+            if (heap.name == "KThread") {
+                auto* thread = reinterpret_cast<Kernel::KThread*>(
+                    scan.ranges.guest_base + heap.offset + place * heap.object_size);
+                restored_threads.emplace_back(thread, place);
+            }
         }
     }
     const auto in_set_member = [&set_members](const u8* at) {
@@ -1504,27 +1827,6 @@ nlohmann::json LoadKernelImageAtStop(System& system, const KernelImageFile& imag
         const auto& [begin, size] = *std::prev(next);
         return at < begin + size;
     };
-
-    // An event that came from the file gets the name that its boot gave it. So a save after
-    // this load names it as that boot did, and a later load in this boot pairs it by its name.
-    for (const SavedHeap& heap : heaps) {
-        if (heap.name != "KEvent") {
-            continue;
-        }
-        for (const auto& [slot, role] : events_to_name) {
-            auto* const event = reinterpret_cast<Kernel::KEvent*>(
-                scan.ranges.guest_base + heap.offset + place_of(heap, slot) * heap.object_size);
-            // The role is "<owner>:<identity>" (ObjectRoles).
-            const Kernel::KProcess* const owner = event->GetOwner();
-            const std::string_view owner_name = owner != nullptr ? owner->GetName() : "";
-            if (std::string_view{role}.substr(0, owner_name.size() + 1) ==
-                fmt::format("{}:", owner_name)) {
-                Service::KernelHelpers::AdoptDebugEventIdentity(
-                    std::addressof(event->GetReadableEvent()), owner_name,
-                    std::string_view{role}.substr(owner_name.size() + 1));
-            }
-        }
-    }
 
     // The address of a secure system resource's memory is in the kernel's linear region. The
     // kernel puts that region at a random place in each boot, and frees the memory by its
@@ -1584,14 +1886,18 @@ nlohmann::json LoadKernelImageAtStop(System& system, const KernelImageFile& imag
                 node->thread->SetWaitQueueAfterLoad(queue->second);
             }
         }
+        for (auto* node : nodes) {
+            old_links.emplace_back(node, node->next);
+        }
         wait.object->LinkWaiters(nodes);
         waits_kept += nodes.size();
     }
 
     step_done("slabs_and_members");
-    Reader reader{entries, entry_chunk->bytes, mover, scan};
+    Reader reader{entries, entry_chunk->bytes, mover, scan, resources};
     {
-        HostCapture capture{reader};
+        reader.undo = &undo;
+        HostCapture capture{reader, &undo};
         system.Kernel().CaptureHostState(capture);
     }
     const size_t kernel_entries = reader.next;
@@ -1599,8 +1905,33 @@ nlohmann::json LoadKernelImageAtStop(System& system, const KernelImageFile& imag
         reader.error = fmt::format("the file's kernel list has {} entries, this machine's has {}",
                                    file_kernel_entries, kernel_entries);
     }
+    if (!reader.error.empty()) {
+        return {{"error", reader.error}};
+    }
+    if (rebuild) {
+        rebuild(wait_lists);
+    }
+    reader.CommitBuffers();
+    for (const auto& [owner, event] : events.updates) {
+        *owner = event;
+    }
+    rollback.Cancel();
+    for (const auto& [event, removed] : events.live_only) {
+        Service::KernelHelpers::ServiceContext::ForgetEvent(event, removed.readable);
+    }
+    for (const auto& [thread, next] : released) {
+        thread->DetachHostState();
+        PutWord(reinterpret_cast<u8*>(thread), next);
+    }
+    for (const auto& [thread, place] : restored_threads) {
+        if (auto it = startup.find(place); it != startup.end()) {
+            thread->RestoreStartedThreads(std::move(it->second));
+        } else if (thread->HasPendingStartedThreads()) {
+            thread->RestoreStartedThreads({});
+        }
+    }
     // Each service entry goes to the object at the same position in this machine's list.
-    if (reader.error.empty() && system.IsPoweredOn()) {
+    if (reader.error.empty()) {
         HostCapture capture{reader};
         CaptureServices(system, capture);
     }
@@ -1608,6 +1939,27 @@ nlohmann::json LoadKernelImageAtStop(System& system, const KernelImageFile& imag
         reader.error = fmt::format("the file has {} entries, this machine's list has {}",
                                    entries.size(), reader.next);
     }
+    // An event that came from the file gets the name that its boot gave it. So a save after
+    // this load names it as that boot did, and a later load in this boot pairs it by its name.
+    for (const SavedHeap& heap : heaps) {
+        if (heap.name != "KEvent") {
+            continue;
+        }
+        for (const auto& [slot, role] : events_to_name) {
+            auto* const event = reinterpret_cast<Kernel::KEvent*>(
+                scan.ranges.guest_base + heap.offset + place_of(heap, slot) * heap.object_size);
+            // The role is "<owner>:<identity>" (ObjectRoles).
+            const Kernel::KProcess* const owner = event->GetOwner();
+            const std::string_view owner_name = owner != nullptr ? owner->GetName() : "";
+            if (std::string_view{role}.substr(0, owner_name.size() + 1) ==
+                fmt::format("{}:", owner_name)) {
+                Service::KernelHelpers::AdoptDebugEventIdentity(
+                    std::addressof(event->GetReadableEvent()), owner_name,
+                    std::string_view{role}.substr(owner_name.size() + 1));
+            }
+        }
+    }
+
     step_done("list");
     steps["list_packed"] = reader.packed_ms;
     // The timer events last, when the list was read to its end: the file's for the types that
@@ -1616,16 +1968,6 @@ nlohmann::json LoadKernelImageAtStop(System& system, const KernelImageFile& imag
     if (reader.error.empty()) {
         timers = SetLoadedTimers(system.CoreTiming(), std::move(reader.timer_events),
                                  reader.timer_types, guest_time_ns, file_guest_time_ns);
-    }
-    // The wait lists name objects and threads by their places in the file.
-    const auto placed = [&mover](json& offset) {
-        offset = Hex(mover.Place(FromHex(offset)));
-    };
-    for (json& list : wait_lists) {
-        placed(list.at("object"));
-        for (json& thread : list.at("threads")) {
-            placed(thread);
-        }
     }
     // The events of the file have the serial numbers of the boot that saved them. The next
     // event of this boot gets a number over them all.
@@ -1741,7 +2083,7 @@ std::optional<std::vector<Common::SaveState::MapRun>> ParseFileHostMap(System& s
             const bool in_guest = run.target < guest_size && run.size <= guest_size - run.target;
             if (run.size == 0 || ((run.address | run.size | run.target) & page_mask) != 0 ||
                 !in_space || !in_guest || run.address < end_of_last ||
-                (run.tag & ~(HostMapRead | HostMapWrite)) != 0) {
+                (run.tag & ~(HostMapRead | HostMapWrite | HostMapExecute)) != 0) {
                 error = fmt::format("run {:#x} of the file's host map is not usable", run.address);
                 return std::nullopt;
             }
@@ -1765,17 +2107,31 @@ nlohmann::json ReadKernelImageHostMap(const KernelImageFile& file) {
     return *found;
 }
 
-std::optional<std::vector<Common::SaveState::MapRun>> LoadedHostMapChanges(
-    System& system, std::span<const Common::SaveState::MapRun> own,
-    const nlohmann::json& file_map) {
+std::optional<HostMapRestore> PlanHostMapRestore(System& system,
+                                                 std::span<const Common::SaveState::MapRun> own,
+                                                 const nlohmann::json& file_map) {
     using Common::SaveState::MapRun;
     std::string error;
-    const auto saved = ParseFileHostMap(system, file_map, error);
+    auto saved = ParseFileHostMap(system, file_map, error);
     if (!saved) {
         return std::nullopt;
     }
-    const auto change =
-        Common::SaveState::DiffMaps(std::vector<MapRun>{own.begin(), own.end()}, *saved);
+    // MarkRegionDebug requires a mapped page. Keep every live watchpoint usable.
+    for (const auto& watch : system.Kernel().ApplicationProcess()->GetWatchpoints()) {
+        if (watch.type == Kernel::DebugWatchpointType::None) {
+            continue;
+        }
+        u64 address = GetInteger(watch.start_address);
+        for (const auto& run : *saved) {
+            if (address - run.address < run.size) {
+                address = run.address + run.size;
+            }
+        }
+        if (address < GetInteger(watch.end_address)) {
+            return std::nullopt;
+        }
+    }
+    auto change = Common::SaveState::DiffMaps(own, *saved);
     std::vector<MapRun> changed = change.unmap;
     changed.insert(changed.end(), change.map.begin(), change.map.end());
     std::ranges::sort(changed, {}, &MapRun::address);
@@ -1790,7 +2146,33 @@ std::optional<std::vector<Common::SaveState::MapRun>> LoadedHostMapChanges(
             ++index;
         }
     }
-    return changed;
+    return HostMapRestore{std::move(*saved), std::move(change), std::move(changed)};
+}
+
+void CommitHostMap(System& system, std::span<const Common::SaveState::MapRun> own,
+                   HostMapRestore& plan, const std::function<void()>& rebuild) {
+    auto& game = *system.Kernel().ApplicationProcess();
+    size_t mapped = 0;
+    bool map_ready = false;
+    try {
+        ApplyHostMap(system, game, plan.change, plan.saved, &mapped);
+        map_ready = true;
+        rebuild();
+    } catch (...) {
+        plan.change.map.resize(mapped);
+        std::swap(plan.change.map, plan.change.unmap);
+        try {
+            ApplyHostMap(system, game, plan.change, own);
+        } catch (...) {
+            map_ready = false;
+        }
+        if (!map_ready) {
+            // Mapping can fail after the software entry changed but before the arena
+            // view exists. Shutdown needs the old translations to release pages.
+            RestoreHostTranslations(system, game, plan.changed, plan.change.map);
+        }
+        throw;
+    }
 }
 
 std::string ApplyLoadedHostMap(System& system, std::span<const Common::SaveState::MapRun> own,

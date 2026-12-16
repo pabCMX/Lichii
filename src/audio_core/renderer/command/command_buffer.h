@@ -372,12 +372,12 @@ public:
      * @param buffer_offset - Base mix buffer offset to use.
      * @param parameter     - Effect parameter to generate from.
      * @param state         - State used by the AudioRenderer between commands.
-     * @param enabled       - Is this command enabled?
+     * @param effect        - Effect that owns the state.
      * @param workbuffer    - Game-supplied memory for the state.
      */
     void GenerateLightLimiterCommand(s32 node_id, s16 buffer_offset,
                                      const LightLimiterInfo::ParameterVersion1& parameter,
-                                     const LightLimiterInfo::State& state, bool enabled,
+                                     const LightLimiterInfo::State& state, const EffectInfoBase& effect,
                                      CpuAddr workbuffer);
 
     /**
@@ -388,13 +388,13 @@ public:
      * @param parameter     - Effect parameter to generate from.
      * @param statistics    - Statistics reported by the AudioRenderer on the limiter's state.
      * @param state         - State used by the AudioRenderer between commands.
-     * @param enabled       - Is this command enabled?
+     * @param effect        - Effect that owns the state.
      * @param workbuffer    - Game-supplied memory for the state.
      */
     void GenerateLightLimiterCommand(s32 node_id, s16 buffer_offset,
                                      const LightLimiterInfo::ParameterVersion2& parameter,
                                      const LightLimiterInfo::StatisticsInternal& statistics,
-                                     const LightLimiterInfo::State& state, bool enabled,
+                                     const LightLimiterInfo::State& state, const EffectInfoBase& effect,
                                      CpuAddr workbuffer);
 
     /**

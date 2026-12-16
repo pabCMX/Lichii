@@ -5,7 +5,7 @@
 
 #include <algorithm>
 #include <memory>
-#include <set>
+#include <map>
 #include <utility>
 #include <vector>
 
@@ -13,6 +13,8 @@
 #include "core/core.h"
 #include "core/device_memory.h"
 #include "core/device_memory_manager.h"
+#include "core/hle/kernel/k_process.h"
+#include "core/savestate/manager.h"
 #include "video_core/control/channel_state.h"
 #include "video_core/gpu.h"
 #include "video_core/gpu_split.h"
@@ -116,18 +118,109 @@ u32 AddressSpaceId(Core::System& system, const Tegra::MemoryManager& manager) {
 
 namespace {
 
-Tegra::MemoryManager* AddressSpace(Core::System& system, u32 id) {
-    for (const auto& channel : LiveChannels(system.GPU())) {
-        if (AddressSpaceId(system, *channel->memory_manager) == id) {
-            return channel->memory_manager;
-        }
+using Managers = std::map<u32, Tegra::MemoryManager*>;
+
+Managers AddressSpaces(Core::System& system, std::span<Tegra::MemoryManager* const> open_spaces) {
+    Managers spaces;
+    for (auto* manager : open_spaces) {
+        spaces.emplace(AddressSpaceId(system, *manager), manager);
     }
-    return nullptr;
+    for (const auto& channel : LiveChannels(system.GPU())) {
+        spaces.emplace(AddressSpaceId(system, *channel->memory_manager), channel->memory_manager);
+    }
+    return spaces;
 }
 
-} // Anonymous namespace
+// NV shared ranges also use the process slot as a key. A load cannot renumber one table alone.
+bool ApplicationOwns(Core::System& system, u64 tag) {
+    return (tag >> 32) <= 1 && system.ApplicationProcess() &&
+           system.Host1x().MemoryManager().RegisteredProcessAtStop(Core::Asid{tag & 0xffffffff}) ==
+               &system.ApplicationMemory();
+}
 
-MapTables CurrentMaps(Core::System& system) {
+constexpr u64 DeviceLimit = u64{1} << Tegra::MaxwellDeviceTraits::device_virtual_bits;
+
+bool Fits(u64 address, u64 size, u64 limit, u64 page_size) {
+    return size && address < limit && size <= limit - address &&
+           ((address | size) & (page_size - 1)) == 0;
+}
+
+bool ValidDeviceMaps(Core::System& system, std::span<const MapRun> maps) {
+    u64 end{};
+    for (const auto& run : maps) {
+        if (!run.linear || run.address < end || !ApplicationOwns(system, run.tag) ||
+            !Fits(run.address, run.size, DeviceLimit, Core::DEVICE_PAGESIZE)) {
+            return false;
+        }
+        const auto& table = system.ApplicationProcess()->GetPageTable().GetImpl();
+        if (!Fits(run.target, run.size, u64{1} << table.GetAddressSpaceBits(),
+                  Core::DEVICE_PAGESIZE)) {
+            return false;
+        }
+        end = run.address + run.size;
+    }
+    return true;
+}
+
+bool ValidGpuMaps(const VideoCommon::GpuTrace::AddressSpaceRecord& space,
+                  std::span<const MapRun> maps) {
+    u64 end{};
+    for (const auto& run : maps) {
+        const u64 page = u64{1} << (run.tag >> 32 ? space.big_page_bits : space.page_bits);
+        const u32 kind = static_cast<u32>(run.tag);
+        if (run.address < end || (run.tag >> 32) > 1 || kind > 0xff ||
+            !Fits(run.address, run.size, u64{1} << space.address_space_bits, page) ||
+            (run.linear ? !Fits(run.target, run.size, DeviceLimit, Core::DEVICE_PAGESIZE)
+                        : run.target != 0 || kind != static_cast<u32>(Tegra::PTEKind::INVALID))) {
+            return false;
+        }
+        end = run.address + run.size;
+    }
+    return true;
+}
+
+MapRun RunOf(const VideoCommon::GpuTrace::MapLog::Entry& entry) {
+    return {.address = entry.gpu_address,
+            .size = entry.end - entry.gpu_address,
+            .target = entry.sparse ? 0 : entry.device_address,
+            .tag = entry.kind | (u64{entry.big_pages} << 32),
+            .linear = !entry.sparse};
+}
+
+bool ValidSpace(const VideoCommon::GpuTrace::AddressSpaceRecord& geometry,
+                const MapTables::Space& space) {
+    if (!ValidGpuMaps(geometry, space.maps) ||
+        !ValidGpuMaps(geometry, space.big)) {
+        return false;
+    }
+    for (size_t i = 0; i < space.kinds.size(); ++i) {
+        const auto [at, kind] = space.kinds[i];
+        if (kind > 0xff || at >= (u64{1} << geometry.address_space_bits) ||
+            (i && at <= space.kinds[i - 1].first)) {
+            return false;
+        }
+    }
+    return std::ranges::all_of(space.maps, [](const MapRun& run) { return !(run.tag >> 32); }) &&
+           std::ranges::all_of(space.big, [](const MapRun& run) { return (run.tag >> 32) == 1; });
+}
+
+void JoinPages(std::vector<MapRun>& runs) {
+    size_t count{};
+    for (const auto& run : runs) {
+        if (count) {
+            auto& last = runs[count - 1];
+            if (last.address + last.size == run.address && last.tag == run.tag &&
+                last.linear == run.linear && (!last.linear || last.target + last.size == run.target)) {
+                last.size += run.size;
+                continue;
+            }
+        }
+        runs[count++] = run;
+    }
+    runs.resize(count);
+}
+
+MapTables ReadMaps(Core::System& system, const Managers& managers) {
     MapTables tables;
     for (const auto& record : system.Host1x().MemoryManager().Maps()) {
         tables.device.push_back({.address = record.address,
@@ -135,31 +228,69 @@ MapTables CurrentMaps(Core::System& system) {
                                  .target = record.virtual_address,
                                  .tag = record.asid | (u64{record.track} << 32)});
     }
-    std::set<u32> seen;
-    for (const auto& channel : LiveChannels(system.GPU())) {
-        const u32 id = AddressSpaceId(system, *channel->memory_manager);
-        if (!seen.insert(id).second) {
-            continue;
+    if (!ValidDeviceMaps(system, tables.device)) {
+        throw Core::SaveState::Refusal{Core::SaveState::Refusal::Kind::Moment,
+                                       "a GPU device map is outside the game's address space"};
+    }
+    for (const auto& [id, manager] : managers) {
+        MapTables::Space space{.id = id, .kinds = StateAccess::PageKinds(*manager)};
+        const auto geometry = StateAccess::AddressSpace(*manager);
+        for (const auto& entry : StateAccess::Maps(*manager)) {
+            if (entry.end > (u64{1} << geometry.address_space_bits) ||
+                entry.gpu_address >= entry.end || !StateAccess::HasOtherPageSize(*manager, entry)) {
+                (entry.big_pages ? space.big : space.maps).push_back(RunOf(entry));
+                continue;
+            }
+            // The log holds the last writer only. A small map can split one big
+            // page into two log entries or hide it entirely.
+            if (!entry.big_pages) {
+                space.maps.push_back(RunOf(entry));
+            }
+            const u64 stride = u64{1} << (entry.big_pages ? geometry.page_bits : geometry.big_page_bits);
+            for (u64 at = entry.gpu_address & ~(stride - 1); at < entry.end; at += stride) {
+                if (const auto big = StateAccess::PageAt(*manager, at, true, entry.kind)) {
+                    if (space.big.empty() || space.big.back().address != big->gpu_address) {
+                        space.big.push_back(RunOf(*big));
+                    } else if (entry.big_pages) {
+                        space.big.back() = RunOf(*big);
+                    }
+                }
+                if (entry.big_pages) {
+                    if (const auto small = StateAccess::PageAt(*manager, at, false, entry.kind)) {
+                        space.maps.push_back(RunOf(*small));
+                    }
+                }
+            }
         }
-        MapTables::Space space{.id = id};
-        for (const auto& entry : StateAccess::Maps(*channel->memory_manager)) {
-            space.maps.push_back({.address = entry.gpu_address,
-                                  .size = entry.end - entry.gpu_address,
-                                  .target = entry.sparse ? 0 : entry.device_address,
-                                  .tag = entry.kind | (u64{entry.big_pages} << 32),
-                                  .linear = !entry.sparse});
+        JoinPages(space.maps);
+        JoinPages(space.big);
+        if (!ValidSpace(geometry, space)) {
+            throw Core::SaveState::Refusal{Core::SaveState::Refusal::Kind::Moment,
+                                           "a GPU mapping does not fit its page table"};
         }
         tables.spaces.push_back(std::move(space));
     }
     return tables;
 }
 
+} // Anonymous namespace
+
+MapTables CurrentMaps(Core::System& system, std::span<Tegra::MemoryManager* const> open_spaces) {
+    return ReadMaps(system, AddressSpaces(system, open_spaces));
+}
+
 MapRestore PlanMapRestore(Core::System& system, const MapTables& saved,
-                          std::span<const MapRun> host_changed) {
+                          std::span<const MapRun> host_changed,
+                          std::span<Tegra::MemoryManager* const> open_spaces) {
     MapRestore restore;
-    const MapTables now = CurrentMaps(system);
+    const auto managers = AddressSpaces(system, open_spaces);
+    const MapTables now = ReadMaps(system, managers);
     if (now.spaces.size() != saved.spaces.size()) {
         restore.refusal = "a GPU address space was made or destroyed since the save";
+        return restore;
+    }
+    if (!ValidDeviceMaps(system, saved.device)) {
+        restore.refusal = "a saved GPU device map is outside the game's address space";
         return restore;
     }
     restore.device = Common::SaveState::DiffMaps(MarkChangedBacking(now.device, host_changed),
@@ -170,18 +301,34 @@ MapRestore PlanMapRestore(Core::System& system, const MapTables& saved,
             restore.refusal = "a GPU address space was made or destroyed since the save";
             return restore;
         }
-        Tegra::MemoryManager* const manager = AddressSpace(system, space.id);
+        auto* const manager = managers.at(space.id);
         const auto geometry = StateAccess::AddressSpace(*manager);
-        restore.spaces.push_back(
-            {space.id, WholePages(Common::SaveState::DiffMaps(space.maps, old->maps), old->maps,
-                                  u64{1} << geometry.page_bits, u64{1} << geometry.big_page_bits)});
+        if (!ValidSpace(geometry, *old)) {
+            restore.refusal = "a saved GPU mapping does not fit its page table";
+            return restore;
+        }
+        const u64 big = u64{1} << geometry.big_page_bits;
+        auto change = Common::SaveState::DiffMaps(space.maps, old->maps);
+        if (!space.big.empty() || !old->big.empty()) {
+            // Unmap clears both PTEs. Diff each page size separately, then
+            // replay both tables in the affected big pages.
+            const auto diff = Common::SaveState::DiffMaps(space.big, old->big);
+            change.unmap.insert(change.unmap.end(), diff.unmap.begin(), diff.unmap.end());
+            change.map.insert(change.map.end(), diff.map.begin(), diff.map.end());
+            auto layers = old->maps;
+            layers.insert(layers.end(), old->big.begin(), old->big.end());
+            change = WholePages(change, layers, big, big);
+        } else {
+            change = WholePages(change, old->maps, u64{1} << geometry.page_bits, big);
+        }
+        restore.spaces.push_back({space.id, std::move(change), manager, old->kinds});
     }
     return restore;
 }
 
 RetiredCaches UnmapForRestore(Core::System& system, const MapRestore& restore) {
     RetiredCaches retired{};
-    GpuSplit::Get().Run([&] {
+    RunOnGpuBack([&] {
         auto& smmu = system.Host1x().MemoryManager();
         // Watches can survive even when the map diff is empty.
         GpuSplit::Get().LendRender([&] {
@@ -192,10 +339,8 @@ RetiredCaches UnmapForRestore(Core::System& system, const MapRestore& restore) {
             smmu.ReleaseCachedPagesForLoad();
         });
         for (const MapRestore::Space& space : restore.spaces) {
-            if (Tegra::MemoryManager* const manager = AddressSpace(system, space.id)) {
-                for (const MapRun& run : space.maps.unmap) {
-                    manager->Unmap(run.address, run.size);
-                }
+            for (const MapRun& run : space.maps.unmap) {
+                space.manager->Unmap(run.address, run.size);
             }
         }
         for (const MapRun& run : restore.device.unmap) {
@@ -207,17 +352,14 @@ RetiredCaches UnmapForRestore(Core::System& system, const MapRestore& restore) {
 }
 
 void MapForRestore(Core::System& system, const MapRestore& restore) {
-    GpuSplit::Get().Run([&system, &restore] {
+    RunOnGpuBack([&system, &restore] {
         auto& smmu = system.Host1x().MemoryManager();
         for (const MapRun& run : restore.device.map) {
             smmu.Map(run.address, run.target, run.size, Core::Asid{run.tag & 0xffffffff},
                      ((run.tag >> 32) & 1) != 0);
         }
         for (const MapRestore::Space& space : restore.spaces) {
-            Tegra::MemoryManager* const manager = AddressSpace(system, space.id);
-            if (manager == nullptr) {
-                continue;
-            }
+            auto* const manager = space.manager;
             for (const MapRun& run : space.maps.map) {
                 const bool big_pages = (run.tag >> 32) != 0;
                 if (run.linear) {
@@ -227,13 +369,14 @@ void MapForRestore(Core::System& system, const MapRestore& restore) {
                     manager->MapSparse(run.address, run.size, big_pages);
                 }
             }
+            StateAccess::RestoreKinds(*manager, space.kinds);
         }
     });
 }
 
 VideoCore::ListPlaceholders DropBuffers(Core::System& system) {
     VideoCore::ListPlaceholders placeholders;
-    GpuSplit::Get().Run([&system, &placeholders] {
+    RunOnGpuBack([&system, &placeholders] {
         if (auto* rasterizer = system.GPU().Renderer().ReadRasterizer(); rasterizer != nullptr) {
             placeholders = rasterizer->DropGuestBuffers(true);
         }
@@ -272,7 +415,7 @@ void InvalidateRestored(Core::System& system,
             runs.emplace_back(page, Core::DEVICE_PAGESIZE);
         }
     }
-    GpuSplit::Get().Run([&system, &runs] {
+    RunOnGpuBack([&system, &runs] {
         auto* const rasterizer = system.GPU().Renderer().ReadRasterizer();
         if (rasterizer == nullptr) {
             return;

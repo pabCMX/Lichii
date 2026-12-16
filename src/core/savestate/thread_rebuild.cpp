@@ -13,6 +13,7 @@
 
 #include <fmt/format.h>
 
+#include "common/fiber.h"
 #include "core/core.h"
 #include "core/cpu_manager.h"
 #include "core/device_memory.h"
@@ -56,6 +57,7 @@ struct Plan {
     std::function<Outputs()> tail;
     /// The thread is in a system call that must be marked as left.
     bool in_svc{};
+    std::shared_ptr<Common::Fiber> stack;
 };
 
 /// The new list nodes of a planned wait on objects that are in no list yet: after a load from
@@ -184,7 +186,7 @@ struct Planned {
 };
 
 /// Decides it for every thread of the game. A thread that gets a plan here must get its new
-/// stack from GiveStacks: the plan of a wait on objects has put its new nodes into
+/// stack from PrepareStacks: the plan of a wait on objects has put its new nodes into
 /// Planned::loose.
 Planned PlanThreads(System& system, Kernel::KProcess& game) {
     Planned planned;
@@ -196,6 +198,10 @@ Planned PlanThreads(System& system, Kernel::KProcess& game) {
         for (Kernel::KThread& thread : game.GetThreadList()) {
             const auto state = thread.GetRawState() & Kernel::ThreadState::Mask;
             const u32 svc_plus_one = thread.GetCurrentSvcPlusOne();
+            if (state == Kernel::ThreadState::Initialized) {
+                plans.push_back({.thread = std::addressof(thread), .kind = "not_started"});
+                continue;
+            }
             if (state == Kernel::ThreadState::Runnable && svc_plus_one == 0) {
                 plans.push_back({.thread = std::addressof(thread), .kind = "guest_code"});
                 continue;
@@ -208,7 +214,7 @@ Planned PlanThreads(System& system, Kernel::KProcess& game) {
             // After a load a waiting thread has no queue object yet.
             if (state != Kernel::ThreadState::Waiting || svc_plus_one == 0) {
                 ++kept[state == Kernel::ThreadState::Waiting ? "a wait outside a system call"
-                                                              : "not started or ended"];
+                                                              : "ended"];
                 continue;
             }
             Plan plan{.thread = std::addressof(thread), .in_svc = true};
@@ -252,12 +258,18 @@ Planned PlanThreads(System& system, Kernel::KProcess& game) {
     return planned;
 }
 
-/// Gives each planned thread its new host stack and its new queue object.
-std::map<std::string, u32> GiveStacks(System& system, std::vector<Plan>& plans) {
+/// Allocate every stack before replacing one or publishing any queue.
+std::map<std::string, u32> PrepareStacks(System& system, std::vector<Plan>& plans) {
     auto& kernel = system.Kernel();
     std::map<std::string, u32> rebuilt;
     for (Plan& plan : plans) {
         Kernel::KThread* const thread = plan.thread;
+        if (plan.kind == "not_started") {
+            plan.stack = std::make_shared<Common::Fiber>(
+                system.GetCpuManager().GetGuestThreadFunc(kernel));
+            ++rebuilt[plan.kind];
+            continue;
+        }
         // On the new stack, when the scheduler runs the thread again: the last part of the
         // system call, as its wrapper does it, then guest code.
         auto after_start = [&system, thread, queue = plan.queue, tail = std::move(plan.tail),
@@ -278,9 +290,8 @@ std::map<std::string, u32> GiveStacks(System& system, std::vector<Plan>& plans) 
                 thread->OnSvcExit(system.Kernel());
             }
         };
-        thread->RebuildHostContext(
-            system.GetCpuManager().GetRebuiltGuestThreadFunc(kernel, std::move(after_start)),
-            plan.queue.get());
+        plan.stack = std::make_shared<Common::Fiber>(
+            system.GetCpuManager().GetRebuiltGuestThreadFunc(kernel, std::move(after_start)));
         ++rebuilt[plan.kind];
     }
     return rebuilt;
@@ -323,7 +334,9 @@ nlohmann::json WaitListsAtStop(System& system) {
     for (Kernel::KSynchronizationObject* const object : objects) {
         json threads = json::array();
         for (const Kernel::KThread* const thread : object->GetWaitingThreadsForDebugging(kernel)) {
-            threads.push_back(offset(thread));
+            if (thread->GetOwnerProcess() == game) {
+                threads.push_back(offset(thread));
+            }
         }
         lists.push_back({{"object", offset(object)}, {"threads", std::move(threads)}});
     }
@@ -398,17 +411,27 @@ nlohmann::json RebuildThreadsAfterLoad(System& system, const nlohmann::json& wai
     report["wait_lists"] = lists.size();
     report["wait_nodes"] = nodes_total;
     report["kept"] = planned.kept;
+    for (const auto& [why, count] : planned.kept) {
+        if (why != "ended") {
+            problems.push_back(fmt::format("{} threads cannot be rebuilt: {}", count, why));
+        }
+    }
     if (!problems.empty()) {
         report["problems"] = std::move(problems);
         return report;
+    }
+    report["rebuilt"] = PrepareStacks(system, planned.plans);
+    report["threads_rebuilt"] = planned.plans.size();
+    for (auto& plan : planned.plans) {
+        plan.thread->GetHostContext() = std::move(plan.stack);
+        plan.thread->SetWaitQueueAfterLoad(plan.queue.get());
     }
     // The load left each list empty, or with the waits of threads that are not the game's
     // (LoadKernelImageAtStop): the game's waits come after them.
     for (const auto& [object, nodes] : lists) {
         object->AppendWaiters(nodes);
     }
-    report["rebuilt"] = GiveStacks(system, planned.plans);
-    report["threads_rebuilt"] = planned.plans.size();
+
     return report;
 }
 

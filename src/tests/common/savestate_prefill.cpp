@@ -12,7 +12,9 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "common/memory_detect.h"
 #include "common/savestate/memory_image.h"
+#include "common/savestate/parallel.h"
 #include "common/savestate/store_prefill.h"
 #include "tests/common/temp_file.h"
 
@@ -47,6 +49,7 @@ PrefillStats Prefill(const std::filesystem::path& root, const std::vector<u8>& m
     options.round_bytes = round_bytes;
     options.write_bytes_per_s = u64{1} << 40;
     options.min_free_bytes = 0;
+    options.min_available_bytes = 0;
     PrefillStats stats;
     std::string error;
     REQUIRE(PrefillMemoryStore(root, memory.data(), ranges, options, stats, {}, error));
@@ -83,6 +86,49 @@ std::vector<u8> DataPages(size_t pages, u64 seed) {
 }
 
 } // Anonymous namespace
+
+TEST_CASE("Low RAM before the only block keeps the preceding pre-fill", "[common][savestate]") {
+    if (!Common::GetAvailablePhysicalMemory().value_or(0)) {
+        SKIP("The host does not report free RAM");
+    }
+    const TestTempFolder root{"prefill-low-ram"};
+    const auto memory = RandomPages(64, 23);
+    REQUIRE(Prefill(root.path, memory, 1).whole);
+    PrefillOptions options;
+    options.threads = 1;
+    options.pass = 2;
+    options.min_free_bytes = 0;
+    options.min_available_bytes = ~u64{0};
+    PrefillStats stats;
+    std::string error;
+    REQUIRE(PrefillMemoryStore(root.path, memory.data(), {{MemoryRange{0, memory.size()}}},
+                               options, stats, {}, error));
+    CHECK(stats.low_ram);
+    CHECK_FALSE(stats.whole);
+    CHECK(stats.pages == 0);
+    ForgetMemoryStores();
+    CHECK(Save(root.path, "slot-1", memory).new_pages == 0);
+    ForgetMemoryStores();
+}
+
+TEST_CASE("A pre-fill can finish after only one helper starts", "[common][savestate]") {
+    const TestTempFolder root{"prefill-start"};
+    const auto memory = RandomPages(256, 67);
+    PrefillOptions options;
+    options.threads = 4;
+    options.min_free_bytes = 0;
+    options.min_available_bytes = 0;
+    PrefillStats stats;
+    std::string error;
+    starts_before_failure = 1;
+    REQUIRE(PrefillMemoryStore(root.path, memory.data(), {{MemoryRange{0, memory.size()}}},
+                               options, stats, {}, error));
+    CHECK(starts_before_failure == -1);
+    CHECK(stats.whole);
+    CHECK(stats.pages == 256);
+    CHECK(Save(root.path, "slot-1", memory).new_pages == 0);
+    ForgetMemoryStores();
+}
 
 TEST_CASE("Save state pre-fill: a save after it writes only the pages that changed",
           "[common][savestate]") {

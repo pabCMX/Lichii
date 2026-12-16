@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -1092,7 +1093,7 @@ public:
     /// The front, after a Drain: waits until GPURender played every packet the back posted. A
     /// drain can end before GPURender plays the back's idle hook (FlushDeferred), which the back
     /// posts once it ran out of work, before it reports quiet.
-    void WaitRenderIdle();
+    [[nodiscard]] bool WaitRenderIdle(std::chrono::steady_clock::time_point deadline);
 
     /// What the sender of an entry tells about the guest memory the back writes running it, for
     /// the front's reads of guest memory (WaitForWrites, MemoryWritesTarget).

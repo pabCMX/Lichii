@@ -18,6 +18,10 @@ namespace Core {
 class System;
 } // namespace Core
 
+namespace Core::SaveState {
+class HostCapture;
+}
+
 namespace Kernel {
 class KEvent;
 class KSharedMemory;
@@ -99,6 +103,7 @@ public:
     /// After a save state load from another boot: each applet's shared memory address is
     /// taken from its kernel object again (SharedMemoryHolder::RefreshAddress).
     void RefreshSharedMemoryAddresses();
+    void CaptureInputPermissions(Core::SaveState::HostCapture& capture);
     AruidData* GetAruidData(u64 aruid);
     AruidData* GetAruidDataByIndex(std::size_t aruid_index);
 

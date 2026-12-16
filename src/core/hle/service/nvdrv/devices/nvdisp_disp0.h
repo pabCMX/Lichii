@@ -26,6 +26,10 @@ public:
     explicit nvdisp_disp0(Core::System& system_, NvCore::Container& core);
     ~nvdisp_disp0() override;
 
+    std::string_view DeviceName() const override {
+        return "/dev/nvdisp_disp0";
+    }
+
     NvResult Ioctl1(DeviceFD fd, Ioctl command, std::span<const u8> input,
                     std::span<u8> output) override;
     NvResult Ioctl2(DeviceFD fd, Ioctl command, std::span<const u8> input,

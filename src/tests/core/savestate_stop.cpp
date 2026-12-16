@@ -9,6 +9,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "common/scope_exit.h"
+#include "common/settings.h"
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/hle/kernel/k_event.h"
@@ -22,6 +24,10 @@
 #include "core/savestate/manager.h"
 #include "core/savestate/stop_point.h"
 #include "tests/core/system_test_context.h"
+#include "video_core/gpu_split.h"
+#include "video_core/gpu_thread.h"
+#include "video_core/nx2.h"
+#include "video_core/savestate/gpu_state.h"
 
 namespace {
 
@@ -122,13 +128,26 @@ TEST_CASE("A thread whose wait ends at the stop leaves its call and suspends the
         }));
         thread->RequestSuspend(kernel, Kernel::SuspendType::System);
         const ThreadAtStop waiting = AtStop(*process, thread);
+        const auto can_save = [&] {
+            std::vector<std::string> problems;
+            StopPoint::CheckSaveWaits(kernel, *process, problems);
+            return problems.empty();
+        };
+        thread->SetCurrentSvcPlusOne(0x22 + 1);
+        CHECK_FALSE(can_save());
+        CHECK_FALSE(StopPoint::WaitIsRebuilt(kernel, *process, *thread));
+        thread->SetCurrentSvcPlusOne(SvcWaitSynchronization + 1);
+        CHECK(StopPoint::WaitIsRebuilt(kernel, *process, *thread));
+        CHECK(can_save());
         CHECK(waiting.at_rest);
         CHECK_FALSE(StopPoint::LeavesCallAtStop(waiting));
         CHECK(StopPoint::ThreadsInCall(kernel, *process) == 0);
 
         REQUIRE(event->Signal(kernel).IsSuccess());
         const ThreadAtStop woken = AtStop(*process, thread);
+        CHECK_FALSE(can_save());
         CHECK_FALSE(woken.at_rest);
+        CHECK_FALSE(StopPoint::WaitIsRebuilt(kernel, *process, *thread));
         CHECK(woken.svc == SvcWaitSynchronization);
         CHECK(StopPoint::LeavesCallAtStop(woken));
         // A save now holds a thread that a load cannot rebuild (stop.in_call_after_capture).
@@ -142,6 +161,7 @@ TEST_CASE("A thread whose wait ends at the stop leaves its call and suspends the
             thread->Resume(kernel, Kernel::SuspendType::System);
             REQUIRE(WaitFor([&] { return left_call.load(); }));
             const ThreadAtStop left = AtStop(*process, thread);
+            CHECK(can_save());
             CHECK(left.at_rest);
             CHECK_FALSE(left.in_svc);
             CHECK(True(thread->GetRawState() & ThreadState::SystemSuspended));
@@ -267,4 +287,121 @@ TEST_CASE("A load ends the host-only state it can end and refuses the rest",
     Core::SaveState::HostOnlyCheck stuck_check{[] { return std::optional<std::string>{"stuck"}; },
                                                [] { return false; }};
     CHECK_THROWS_AS(Core::SaveState::EndHostOnlyStateForLoad(), Core::SaveState::Refusal);
+}
+
+TEST_CASE("A file save keeps its first fence wait after reaching a quiet stop", "[core][savestate]") {
+    using namespace std::chrono_literals;
+    const Core::SaveState::StopOptions save{.gpu_boundary = true, .saving = true};
+    const auto now = std::chrono::steady_clock::now();
+    const auto stop = now + 10ms;
+    CHECK(save.FenceDeadline(now, stop, true, false) == now + 5s);
+    CHECK(save.FenceDeadline(now, stop, true, true) == stop);
+    CHECK(save.FenceDeadline(now, stop, false, false) == stop);
+}
+
+TEST_CASE("A held GPU job returns its exception and leaves the worker available", "[core][savestate]") {
+    Core::SaveState::GpuHold hold;
+    std::jthread worker{[&] { hold.Serve(); }};
+    SCOPE_EXIT {
+        hold.Release();
+    };
+    REQUIRE(hold.WaitUntil(std::chrono::steady_clock::now() + std::chrono::seconds{5}));
+    CHECK_THROWS_AS(hold.Run([] { throw std::runtime_error{"fence"}; }), std::runtime_error);
+    std::thread::id ran;
+    hold.Run([&] { ran = std::this_thread::get_id(); });
+    CHECK(ran == worker.get_id());
+}
+
+TEST_CASE("A failed GPU drain reaches the stop before it submits jobs", "[core][savestate]") {
+    Core::SaveState::GpuHold hold;
+    std::jthread worker{
+        [&] { hold.Serve(false, std::make_exception_ptr(std::runtime_error{"drain"})); }};
+    SCOPE_EXIT {
+        hold.Release();
+    };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    CHECK_THROWS_AS(hold.WaitUntil(deadline), std::runtime_error);
+}
+
+TEST_CASE("A busy GPU boundary leaves queued work for the next tick", "[core][savestate]") {
+    Core::SaveState::GpuHold hold;
+    std::jthread worker{[&] { hold.Serve(false); }};
+    SCOPE_EXIT {
+        hold.Release();
+    };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    CHECK_FALSE(hold.WaitUntil(deadline));
+    CHECK(std::chrono::steady_clock::now() < deadline);
+}
+
+TEST_CASE("A timed out fence drain stays with the GPU worker", "[core][savestate]") {
+    using namespace std::chrono_literals;
+    Core::SaveState::GpuHold hold;
+    std::promise<void> present;
+    auto frame = present.get_future().share();
+    std::atomic<bool> completed{};
+    std::jthread worker{[&] { hold.Serve(); }};
+    SCOPE_EXIT {
+        hold.Release();
+    };
+    const auto deadline = std::chrono::steady_clock::now() + 20ms;
+    const bool done = hold.DrainUntil([frame, &completed] {
+        completed = frame.wait_for(5s) == std::future_status::ready;
+        return true;
+    }, deadline);
+    CHECK_FALSE(done);
+    CHECK_FALSE(completed.load());
+    present.set_value();
+    hold.Release();
+    worker.join();
+    CHECK(completed.load());
+}
+
+TEST_CASE("A save state returns GPUBack and lent render exceptions to the caller",
+          "[core][savestate][gpu_split]") {
+    using VideoCore::SaveState::RunOnGpuBack;
+    auto& split = VideoCommon::GpuSplit::Get();
+    REQUIRE_FALSE(split.Active());
+    ScopedSystemTestContext context;
+    Core::System system;
+    system.Initialize();
+    const bool ampere = Tegra::g_nx2_ampere.exchange(true);
+    const auto backend = Settings::values.renderer_backend.GetValue();
+    Settings::values.renderer_backend.SetValue(Settings::RendererBackend::Vulkan);
+    SCOPE_EXIT {
+        split.Stop();
+        split.ConfigureRenderFollower(false, false, false);
+        Settings::values.renderer_backend.SetValue(backend);
+        Tegra::g_nx2_ampere.store(ampere);
+    };
+    split.ConfigureRenderFollower(true, true, true);
+    split.MaybeStart(system);
+    REQUIRE(split.Active());
+    REQUIRE(split.RenderFollowerRunning());
+    std::thread::id back;
+    std::thread::id render;
+    CHECK_THROWS_AS(RunOnGpuBack([&] {
+        back = std::this_thread::get_id();
+        throw std::runtime_error{"back"};
+    }), std::runtime_error);
+    CHECK_THROWS_AS(RunOnGpuBack([&] {
+        split.LendRender([&] {
+            render = std::this_thread::get_id();
+            throw std::bad_alloc{};
+        });
+    }), std::bad_alloc);
+    CHECK(back != std::this_thread::get_id());
+    CHECK(render != back);
+    CHECK(render != std::this_thread::get_id());
+}
+
+TEST_CASE("A full GPU queue refuses a stop without waiting for a consumer", "[core][savestate]") {
+    ScopedSystemTestContext context;
+    Core::System system;
+    auto gpu = std::make_unique<VideoCommon::GPUThread::ThreadManager>(system);
+    size_t queued = 0;
+    while (queued <= Common::detail::DefaultCapacity && gpu->TryRunAtBoundary([] {})) {
+        ++queued;
+    }
+    CHECK(queued == Common::detail::DefaultCapacity);
 }

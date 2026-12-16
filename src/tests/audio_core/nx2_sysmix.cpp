@@ -16,9 +16,123 @@
 #include "core/hle/service/audio/nx2_audio_device_manager.h"
 #include "core/hle/service/audio/nx2_sysmix.h"
 #include "tests/audio_core/sysmix_test_context.h"
+#include "tests/core/savestate_packed_entries.h"
 
 using Service::Audio::SysmixOutput;
 using SysmixTests::Context;
+
+TEST_CASE("A sysmix load restores the host stream without moving the ring cursor",
+          "[sysmix][savestate]") {
+    Context context;
+    SysmixOutput stream{context.system, *context.process, context.sink, 1, Context::Base,
+                        Context::Size, 0x24};
+    Core::SaveState::Test::PackedEntries saved;
+    Core::SaveState::HostCapture capture{saved};
+    const auto restore = [&] {
+        saved.loading = true;
+        saved.next = 0;
+        stream.CaptureHostState(capture);
+        REQUIRE(saved.ok);
+    };
+    SECTION("Closed") {
+        stream.CaptureHostState(capture);
+        REQUIRE(stream.Open(5, 2, 48000, 480, 0, 0).IsSuccess());
+        restore();
+        CHECK(context.sink.streams.empty());
+        CHECK(stream.GetState() == 0);
+        return;
+    }
+    const u32 cursor = 7;
+    REQUIRE(context.Memory().WriteBlock(Context::Base + 0x44, &cursor, sizeof(cursor)));
+    REQUIRE(stream.Open(5, 2, 48000, 480, 0, 0).IsSuccess());
+    SECTION("Disengaged") {
+        stream.CaptureHostState(capture);
+        REQUIRE(stream.SetEngaged(true).IsSuccess());
+        restore();
+        REQUIRE(context.sink.last);
+        CHECK(context.sink.last->IsPaused());
+        return;
+    }
+    REQUIRE(stream.SetEngaged(true).IsSuccess());
+    context.sink.last->SetSystemVolume(0.25f);
+    stream.CaptureHostState(capture);
+    SECTION("Discard queued output from after the save") {
+        context.sink.last->SetSystemVolume(0.5f);
+        stream.Pump();
+        REQUIRE(context.sink.last->HasPendingAudio());
+        restore();
+        REQUIRE(context.sink.last);
+        CHECK_FALSE(context.sink.last->HasPendingAudio());
+        CHECK(context.sink.last->GetSystemVolume() == 0.5f);
+        return;
+    }
+    stream.Close();
+    bool reopening{};
+    SECTION("Reopen") {
+        REQUIRE(context.sink.streams.empty());
+        reopening = true;
+    }
+    SECTION("Replace a different format") {
+        REQUIRE(stream.Open(2, 6, 48000, 480, 0, 0).IsSuccess());
+    }
+    SECTION("A failed load leaves the live stream running") {
+        REQUIRE(stream.Open(2, 6, 48000, 480, 0, 0).IsSuccess());
+        REQUIRE(stream.SetEngaged(true).IsSuccess());
+        const auto* live = context.sink.last;
+        context.sink.ready = false;
+        saved.preparing = true;
+        CHECK_THROWS_AS(stream.CaptureHostState(capture), std::runtime_error);
+        REQUIRE(context.sink.streams.size() == 1);
+        CHECK(context.sink.streams.front().get() == live);
+        CHECK_FALSE(live->IsPaused());
+        CHECK(context.sink.GetSystemChannels() == 6);
+        return;
+    }
+    SECTION("Host rejected the stream") {
+        SECTION("Open failed") {
+            context.sink.ready = false;
+        }
+        SECTION("Start failed") {
+            context.sink.fail_start = true;
+        }
+        CHECK_THROWS_AS(restore(), std::runtime_error);
+        CHECK(stream.GetState() == 0);
+        return;
+    }
+    restore();
+    REQUIRE(context.sink.streams.size() == 1);
+    REQUIRE(context.sink.last);
+    if (reopening) {
+        CHECK(context.sink.last->GetSystemVolume() == 0.25f);
+    }
+    CHECK(context.sink.last->GetSystemChannels() == 2);
+    CHECK(context.sink.GetSystemChannels() == 2);
+    CHECK_FALSE(context.sink.last->IsPaused());
+    stream.Pump();
+    CHECK(stream.GetState() == 2);
+    CHECK(stream.GetCounters().accepted_frames == 240);
+}
+
+TEST_CASE("A sysmix load discards later microphone samples", "[sysmix][savestate]") {
+    Context context;
+    SysmixOutput stream{
+        context.system, *context.process, context.sink, 2, Context::Base, Context::Size, 2, true};
+    REQUIRE(stream.Open(2, 1, 48000, 8, 0, 0).IsSuccess());
+    REQUIRE(stream.SetEngaged(true).IsSuccess());
+    Core::SaveState::Test::PackedEntries saved;
+    Core::SaveState::HostCapture capture{saved};
+    stream.CaptureHostState(capture);
+    const std::array<s16, 2> samples{1000, 3000};
+    context.sink.last->ProcessAudioIn(samples, 1);
+    REQUIRE(context.sink.last->HasPendingAudio());
+    saved.loading = true;
+    stream.CaptureHostState(capture);
+    REQUIRE(saved.ok);
+    stream.Pump();
+    u32 write{};
+    REQUIRE(context.Memory().Read32Acquire(Context::Base + 0x1004, write));
+    CHECK(write == 0);
+}
 
 TEST_CASE("sysmix input accepts a ring without output timestamp storage", "[sysmix][input]") {
     Context context;

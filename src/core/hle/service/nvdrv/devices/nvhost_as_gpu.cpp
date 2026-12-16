@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -217,10 +218,33 @@ void nvhost_as_gpu::OnOpen(NvCore::SessionId session_id, DeviceFD fd) {
 }
 
 void nvhost_as_gpu::CaptureHostState(Core::SaveState::HostCapture& capture) {
-    // The Switch 2 records only. The records of the ioctl mapping path (mapping_map,
-    // allocation_map, the VM allocators) are not in a save: Switch 2 titles do not use it.
     std::scoped_lock lk{mutex};
-    capture.Copy(nx2_device_ranges, nx2_sparse_ranges);
+    // The page sizes and bounds belong to the live GPU memory manager.
+    capture.RequireSame("NV address space",
+                        std::array<u64, 7>{nx2_session.id, vm.initialised, vm.big_page_size,
+                                           vm.va_range_start, vm.va_range_split, vm.va_range_end,
+                                           vm.absolute_big_page_limit});
+    if (vm.initialised) {
+        const bool bound = std::ranges::any_of(system.GPU().Channels(), [&](const auto& channel) {
+            return channel->initialized && channel->payload && channel->memory_manager == gmmu.get();
+        });
+        capture.RequireSame("NV channel address space",
+                            std::pair{gmmu->GetID() - system.GPU().FirstAddressSpaceId(), bound});
+        const auto save_allocator = [&](VM::Allocator& allocator) {
+            capture.State([&] { return allocator.CopyHostState(); },
+                          [&](const auto& state) { allocator.ApplyHostState(state); });
+        };
+        save_allocator(*vm.small_page_allocator);
+        save_allocator(*vm.big_page_allocator);
+    }
+    capture.Copy(mapping_map, allocation_map, nx2_device_ranges, nx2_sparse_ranges,
+                 nx2_syncpoint_shim);
+    capture.OnLoad([this] {
+        if (gmmu) {
+            gmmu->SetNativeSyncpointShim(nx2_syncpoint_shim ? vm.va_range_end - VM::LICHII_PAGESIZE
+                                                            : 0);
+        }
+    });
 }
 
 void nvhost_as_gpu::Nx2Map(u64 gpu_address, u64 cpu_address, u64 size) {

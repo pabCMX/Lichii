@@ -3,13 +3,18 @@
 
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <map>
+
 #include "common/logging.h"
 #include "core/core.h"
 #include "core/core_timing.h"
+#include "core/hle/kernel/kernel.h"
+#include "core/hle/service/am/applet_manager.h"
 #include "core/hle/service/ipc_helpers.h"
 #include "core/hle/service/set/system_settings_server.h"
 #include "core/hle/service/sm/sm.h"
 #include "core/savestate/host_capture.h"
+#include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/hid_core.h"
 #include "hid_core/hid_util.h"
 #include "hid_core/resource_manager.h"
@@ -114,12 +119,132 @@ void ResourceManager::Initialize() {
     is_initialized = true;
 }
 
+void SixAxis::CaptureHostState(Core::SaveState::HostCapture& capture) {
+    std::array<bool, NPAD_COUNT> enabled{};
+    for (size_t i = 0; i < enabled.size(); ++i) {
+        enabled[i] = controller_data[i].sixaxis_sensor_enabled;
+    }
+    capture.Copy(enabled);
+    capture.OnLoad([&] {
+        for (size_t i = 0; i < enabled.size(); ++i) {
+            controller_data[i].sixaxis_sensor_enabled = enabled[i];
+        }
+    });
+}
+
+void AppletResource::CaptureInputPermissions(Core::SaveState::HostCapture& capture) {
+    std::map<u64, u32> permissions;
+    for (const auto& applet : data) {
+        if (applet.flag.is_initialized) {
+            permissions.emplace(applet.aruid, applet.flag.raw);
+        }
+    }
+    capture.Copy(permissions);
+    capture.OnLoad([&] {
+        for (const auto& [aruid, bits] : permissions) {
+            DataStatusFlag flag{.raw = bits};
+            EnablePadInput(aruid, flag.enable_pad_input);
+            EnableSixAxisSensor(aruid, flag.enable_six_axis_sensor);
+            EnableTouchScreen(aruid, flag.enable_touchscreen);
+        }
+    });
+}
+
+void NPadResource::CaptureStyles(Core::SaveState::HostCapture& capture) {
+    const auto styles = [](const NPadData& data) {
+        return std::pair{data.GetSupportedNpadStyleSet(),
+                         data.GetNpadStatus().is_supported_styleset_set.Value() != 0};
+    };
+    std::map<u64, std::pair<Core::HID::NpadStyleSet, bool>> by_aruid;
+    for (const auto& pad : state) {
+        if (pad.flag.is_initialized) {
+            by_aruid.emplace(pad.aruid, styles(pad.data));
+        }
+    }
+    auto active = styles(active_data);
+    capture.Copy(by_aruid, active_data_aruid, active);
+    capture.OnLoad([&] {
+        for (const auto& [aruid, style] : by_aruid) {
+            const auto index = GetIndexFromAruid(aruid);
+            if (index < state.size()) {
+                state[index].data.RestoreSupportedStyles(style.first, style.second);
+            }
+        }
+        active_data.RestoreSupportedStyles(active.first, active.second);
+    });
+}
+
+void NPad::CaptureStyles(Core::SaveState::HostCapture& capture) {
+    std::scoped_lock lock{mutex};
+    std::array<std::pair<Core::HID::NpadStyleIndex, bool>, MaxSupportedNpadIdTypes> styles{};
+    decltype(styles) configured{};
+    for (size_t i = 0; i < styles.size(); ++i) {
+        const auto* device = hid_core.GetEmulatedControllerByIndex(i);
+        styles[i] = {device->GetNpadStyleIndex(), device->IsConnected()};
+        configured[i] = device->ConfiguredStyle();
+    }
+    // A guest can change the effective style. Only the frontend owns the configuration, and
+    // the player can change it or the dock mode between a save and a load. The controllers
+    // of this machine stay then, as they do after a change during play.
+    const bool docked = hid_core.kernel.System().GetAppletManager().IsDockedAtStop();
+    auto saved_docked = docked;
+    auto saved_configured = configured;
+    capture.Copy(saved_docked, saved_configured);
+    npad_resource.CaptureStyles(capture);
+    capture.Copy(style_set_aruids);
+    std::scoped_lock shared_lock{*applet_resource_holder.shared_mutex};
+    auto& applets = *applet_resource_holder.applet_resource;
+    using Connections = std::array<std::array<bool, 3>, MaxSupportedNpadIdTypes>;
+    std::map<u64, Connections> connections;
+    for (size_t i = 0; i < controller_data.size(); ++i) {
+        const auto* data = applets.GetAruidDataByIndex(i);
+        if (!data->flag.is_initialized) {
+            continue;
+        }
+        auto& state = connections[data->aruid];
+        for (size_t j = 0; j < state.size(); ++j) {
+            const auto& pad = controller_data[i][j];
+            state[j] = {pad.is_connected, pad.is_dual_left_connected, pad.is_dual_right_connected};
+        }
+    }
+    auto supported = hid_core.GetSupportedStyleTag();
+    capture.Copy(supported.raw, styles, connections);
+    capture.OnLoad([&] {
+        hid_core.supported_style_tag.store(supported.raw, std::memory_order_relaxed);
+        const bool same_frontend = saved_docked == docked && saved_configured == configured;
+        for (size_t i = 0; i < styles.size(); ++i) {
+            auto* device = hid_core.GetEmulatedControllerByIndex(i);
+            const auto [type, connected] =
+                same_frontend ? styles[i]
+                              : std::pair{device->GetNpadStyleIndex(), device->IsConnected()};
+            device->RestoreStyle(supported, type, connected);
+        }
+        if (!same_frontend) {
+            return;
+        }
+        for (const auto& [aruid, state] : connections) {
+            const auto index = applets.GetIndexFromAruid(aruid);
+            if (index >= controller_data.size()) {
+                continue;
+            }
+            for (size_t j = 0; j < state.size(); ++j) {
+                auto& pad = controller_data[index][j];
+                pad.is_connected = state[j][0];
+                pad.is_dual_left_connected = state[j][1];
+                pad.is_dual_right_connected = state[j][2];
+            }
+        }
+    });
+}
+
 void ResourceManager::CaptureHostState(Core::SaveState::HostCapture& capture) {
-    // HID writes the pad state through a host pointer to each applet's shared memory. After a
-    // load from a file of another boot the kernel object of the memory and the game's page
-    // table are the file's, and the memory can be at another place in guest memory. Nothing
-    // else of HID is in a save state yet. The hid session gives this entry, so a game that
-    // closed every hid session and still has an applet resource is not covered.
+    {
+        std::scoped_lock lock{shared_mutex};
+        applet_resource->CaptureInputPermissions(capture);
+        if (six_axis) {
+            six_axis->CaptureHostState(capture);
+        }
+    }
     capture.OnLoad([this] {
         {
             std::scoped_lock lock{shared_mutex};
@@ -130,6 +255,9 @@ void ResourceManager::CaptureHostState(Core::SaveState::HostCapture& capture) {
             npad->RefreshSharedMemory();
         }
     });
+    if (npad) {
+        npad->CaptureStyles(capture);
+    }
 }
 
 std::shared_ptr<AppletResource> ResourceManager::GetAppletResource() const {

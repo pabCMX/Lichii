@@ -32,7 +32,7 @@ struct ListPlaceholders {
 
 /// The host's side of the samples counter (occlusion queries) as a save state finds it
 /// (RasterizerInterface::SamplesCounter). The guest's count between a counter reset and its
-/// report lives here, in host query slots and two host numbers. No state holds it.
+/// report lives here, in host query slots and two host numbers.
 struct SamplesCounterState {
     bool running{};         ///< A host query is open
     bool accumulating{};    ///< The sum of earlier slots goes on (multi-slot reports)

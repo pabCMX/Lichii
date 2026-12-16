@@ -1467,34 +1467,33 @@ struct KernelCore::SlabHeapContainer {
     KSlabHeap<KEventInfo> event_info;
     KSlabHeap<KDebug> debug;
 
-    /// Calls func with each heap.
     void ForEach(const auto& func) {
-        func(client_session);
-        func(event);
-        func(port);
-        func(process);
-        func(resource_limit);
-        func(session);
-        func(light_session);
-        func(shared_memory);
-        func(shared_memory_info);
-        func(thread);
-        func(transfer_memory);
-        func(code_memory);
-        func(device_address_space);
-        func(page_buffer);
-        func(thread_local_page);
-        func(object_name);
-        func(session_request);
-        func(secure_system_resource);
-        func(lock_info);
-        func(event_info);
-        func(debug);
+        func("KClientSession", client_session);
+        func("KEvent", event);
+        func("KPort", port);
+        func("KProcess", process);
+        func("KResourceLimit", resource_limit);
+        func("KSession", session);
+        func("KLightSession", light_session);
+        func("KSharedMemory", shared_memory);
+        func("KSharedMemoryInfo", shared_memory_info);
+        func("KThread", thread);
+        func("KTransferMemory", transfer_memory);
+        func("KCodeMemory", code_memory);
+        func("KDeviceAddressSpace", device_address_space);
+        func("KPageBuffer", page_buffer);
+        func("KThreadLocalPage", thread_local_page);
+        func("KObjectName", object_name);
+        func("KSessionRequest", session_request);
+        func("KSecureSystemResource", secure_system_resource);
+        func("KThread::LockWithPriorityInheritanceInfo", lock_info);
+        func("KEventInfo", event_info);
+        func("KDebug", debug);
     }
 };
 
 void KernelCore::ForEachSlabHeap(const std::function<void(const SlabHeapInfo&)>& func) const {
-    const auto& heaps = *slab_heap_container;
+    auto& heaps = *slab_heap_container;
     const auto report = [&func](const char* name, const auto& heap) {
         func({.name = name,
               .start = heap.GetSlabHeapAddress(),
@@ -1502,27 +1501,7 @@ void KernelCore::ForEachSlabHeap(const std::function<void(const SlabHeapInfo&)>&
               .slot_count = heap.GetObjectSize() != 0 ? heap.GetSlabHeapSize() : 0,
               .free_head = heap.GetFreeHead()});
     };
-    report("KClientSession", heaps.client_session);
-    report("KEvent", heaps.event);
-    report("KPort", heaps.port);
-    report("KProcess", heaps.process);
-    report("KResourceLimit", heaps.resource_limit);
-    report("KSession", heaps.session);
-    report("KLightSession", heaps.light_session);
-    report("KSharedMemory", heaps.shared_memory);
-    report("KSharedMemoryInfo", heaps.shared_memory_info);
-    report("KThread", heaps.thread);
-    report("KTransferMemory", heaps.transfer_memory);
-    report("KCodeMemory", heaps.code_memory);
-    report("KDeviceAddressSpace", heaps.device_address_space);
-    report("KPageBuffer", heaps.page_buffer);
-    report("KThreadLocalPage", heaps.thread_local_page);
-    report("KObjectName", heaps.object_name);
-    report("KSessionRequest", heaps.session_request);
-    report("KSecureSystemResource", heaps.secure_system_resource);
-    report("KThread::LockWithPriorityInheritanceInfo", heaps.lock_info);
-    report("KEventInfo", heaps.event_info);
-    report("KDebug", heaps.debug);
+    heaps.ForEach(report);
 }
 
 template <typename T>

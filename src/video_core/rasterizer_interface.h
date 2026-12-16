@@ -418,6 +418,13 @@ public:
         return {};
     }
 
+    /// After WaitFenceWork, an open count can be zero. A closed count has no value.
+    virtual std::optional<u64> SaveSamplesCounter() {
+        return std::nullopt;
+    }
+
+    virtual void RestoreSamplesCounter([[maybe_unused]] std::optional<u64> count) {}
+
     /// Deletes every cached buffer, after the work that fences still hold. With write_back,
     /// buffer data that only the host GPU has goes to guest memory first. Without it, that data
     /// is given up. A save state calls it before it reads or writes guest memory: after it, no
@@ -427,6 +434,15 @@ public:
     /// owns the rasterizer.
     virtual ListPlaceholders DropGuestBuffers([[maybe_unused]] bool write_back) {
         return {};
+    }
+
+    /// A stop drains GPUBack, which can submit work to the fencing thread.
+    virtual void BeginStateBoundary() {}
+    virtual void EndStateBoundary() {}
+
+    /// A frame tick at a stop can land queued copies and collect live images.
+    virtual bool CanAdvanceState(bool) {
+        return true;
     }
 
     /// A save state's save: the contents of every image that only the host GPU holds go to guest

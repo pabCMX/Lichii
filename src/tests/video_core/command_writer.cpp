@@ -381,7 +381,11 @@ TEST_CASE("A channel waiting at an acquire resumes where it waited after a save 
     // Bytes cut short do not fit, and leave the channel with no wait.
     CHECK_FALSE(b.RestoreWaitingState(std::span<const u8>{*saved}.first(saved->size() - 1)));
     CHECK_FALSE(b.puller.HasPendingAcquire());
-    REQUIRE(b.RestoreWaitingState(*saved));
+    std::shared_ptr<Tegra::WaitingState> prepared;
+    REQUIRE(b.RestoreWaitingState(*saved, false, &prepared));
+    CHECK_FALSE(b.puller.HasPendingAcquire());
+    CHECK(b.dma_pushbuffer.empty());
+    REQUIRE(b.RestoreWaitingState({}, true, &prepared));
     REQUIRE(b.puller.HasPendingAcquire());
     const auto wait = b.puller.PendingAcquireWait();
     REQUIRE(wait.has_value());

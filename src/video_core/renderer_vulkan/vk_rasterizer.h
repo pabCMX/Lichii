@@ -179,6 +179,11 @@ public:
     // Save states: the engine side. Each runs on GPURender when it owns the query cache and the
     // texture cache.
     VideoCore::SamplesCounterState SamplesCounter() override;
+    std::optional<u64> SaveSamplesCounter() override;
+    void RestoreSamplesCounter(std::optional<u64> count) override;
+    void BeginStateBoundary() override;
+    void EndStateBoundary() override;
+    bool CanAdvanceState(bool) override;
     VideoCore::GuestImageStats FlushGuestImages() override;
     VideoCore::GuestImageStats ReloadGuestImages() override;
     std::vector<std::pair<DAddr, u64>> NativeOrderRuns() override;
@@ -227,6 +232,8 @@ public:
                                                             u32 pixel_stride);
 
 private:
+    friend struct SamplesCounterTestAccess;
+
     static constexpr const u64 NEEDS_D24[] = {
         0x01006A800016E000ULL, // SSBU
         0x0100E95004038000ULL, // XC2

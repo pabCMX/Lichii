@@ -1426,6 +1426,20 @@ Result KServerSession::OnRequest(KernelCore& kernel, KSessionRequest* request) {
     return GetCurrentThread(kernel).GetWaitResult();
 }
 
+bool KServerSession::RequeuePollAtStop(KernelCore& kernel, u64 thread_id) {
+    auto* const request = m_current_request;
+    if (!request || request->GetEvent() || request->GetAddress() || !request->GetThread() ||
+        request->GetThread()->GetThreadId() != thread_id) {
+        return false;
+    }
+    // The saved slab includes the reference held by HLERequestContext. ReceiveRequestHLE
+    // takes it again when the service loop finds the session signaled after the gate opens.
+    m_current_request = nullptr;
+    m_request_list.push_front(*request);
+    request->GetThread()->Close(kernel);
+    return true;
+}
+
 KSessionRequest* KServerSession::FindSyncRequest(const KThread* thread) {
     const auto is_it = [thread](const KSessionRequest& request) {
         return request.GetThread() == thread && request.GetEvent() == nullptr;

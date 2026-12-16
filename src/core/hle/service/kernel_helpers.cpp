@@ -14,6 +14,7 @@
 
 #include <fmt/format.h>
 
+#include "common/uuid.h"
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/hle/kernel/k_event.h"
@@ -44,6 +45,7 @@ struct DebugName {
     std::string in_context;
 };
 std::mutex debug_names_mutex;
+Common::UUID name_epoch{};
 std::unordered_map<const Kernel::KReadableEvent*, DebugName> debug_names;
 /// For a name with no context: how many events got it since the boot.
 std::unordered_map<std::string, u32> debug_name_counts;
@@ -211,8 +213,17 @@ void AdoptDebugEventIdentity(const Kernel::KReadableEvent* event, std::string_vi
     }
 }
 
+std::string DebugEventEpoch() {
+    std::scoped_lock lk{debug_names_mutex};
+    if (name_epoch.IsInvalid()) {
+        name_epoch = Common::UUID::MakeRandom();
+    }
+    return name_epoch.RawString();
+}
+
 void ResetDebugEventNames() {
     std::scoped_lock lk{debug_names_mutex};
+    name_epoch = {};
     debug_names.clear();
     debug_name_counts.clear();
     live_numbers.clear();
@@ -260,13 +271,18 @@ Kernel::KEvent* ServiceContext::CreateEvent(std::string&& name) {
     return event;
 }
 
+void ServiceContext::ForgetEvent(const Kernel::KEvent* event,
+                                 const Kernel::KReadableEvent* readable) {
+    {
+        std::scoped_lock lk{event_names_mutex};
+        event_names.erase(event);
+    }
+    ClearDebugEventName(readable);
+}
+
 void ServiceContext::CloseEvent(Kernel::KEvent* event) {
     if (event) {
-        {
-            std::scoped_lock lk{event_names_mutex};
-            event_names.erase(event);
-        }
-        ClearDebugEventName(&event->GetReadableEvent());
+        ForgetEvent(event, &event->GetReadableEvent());
         event->GetReadableEvent().Close(kernel);
         event->Close(kernel);
     }

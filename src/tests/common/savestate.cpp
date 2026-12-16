@@ -159,6 +159,26 @@ TEST_CASE("Save state serializer: another marker is an error", "[common][savesta
     REQUIRE(!read.Ok());
 }
 
+TEST_CASE("An oversized state leaves the previous file in place", "[common][savestate]") {
+    StateFile file;
+    file.Set("original", 1, {42});
+    const TestTempFile path{"oversized-state"};
+    std::string error;
+    REQUIRE(file.Write(path.path, error));
+    // Each chunk borrows the same 4 MiB buffer, so the test needs no large allocation.
+    const std::vector<u8> block(4 << 20);
+    auto& chunks = const_cast<std::map<std::string, Chunk, std::less<>>&>(file.Chunks());
+    for (size_t i = 0; i < 1024; ++i) {
+        chunks.emplace(std::to_string(i), Chunk{1, block});
+    }
+    REQUIRE_FALSE(file.Write(path.path, error));
+    const auto saved = StateFile::Read(path.path, error);
+    REQUIRE(saved);
+    CHECK(saved->Chunks().size() == 1);
+    REQUIRE(saved->Find("original"));
+    CHECK(saved->Find("original")->bytes.front() == 42);
+}
+
 TEST_CASE("Save state file: chunks and identity round trip", "[common][savestate]") {
     StateFile file;
     file.identity = MakeIdentity();

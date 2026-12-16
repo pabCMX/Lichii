@@ -11,6 +11,8 @@
 // - A buffer on the host heap that keeps its size has its contents copied (Buffer).
 // - A container that can grow is copied as a value (Copy).
 
+#include <cstddef>
+#include <cstring>
 #include <memory>
 #include <vector>
 
@@ -95,6 +97,32 @@ void KScheduler::CaptureHostState(Core::SaveState::HostCapture& capture) {
     capture.Object(m_switch_cur_thread);
     capture.Object(m_switch_highest_priority_thread);
     capture.Object(m_switch_from_schedule);
+}
+
+bool KThread::ReadWaitObjects(const u8* slot, std::vector<u64>& objects) {
+    // Read bytes only. The pointers and host members belong to the saving process.
+    ThreadState state{};
+    u32 svc_plus_one{};
+    static_assert(sizeof(state) == sizeof(m_thread_state));
+    static_assert(sizeof(svc_plus_one) == sizeof(m_current_svc_plus_one));
+    std::memcpy(&state, slot + offsetof(KThread, m_thread_state), sizeof(state));
+    std::memcpy(&svc_plus_one, slot + offsetof(KThread, m_current_svc_plus_one), sizeof(svc_plus_one));
+    objects.clear();
+    if ((state & ThreadState::Mask) != ThreadState::Waiting || svc_plus_one != 0x18 + 1) {
+        return true;
+    }
+    u64 count{};
+    std::memcpy(&count, slot + offsetof(KThread, m_thread_context) +
+                            offsetof(Svc::ThreadContext, r) + 2 * sizeof(u64), sizeof(count));
+    if (static_cast<u32>(count) > Svc::ArgumentHandleCountMax) {
+        return false;
+    }
+    objects.resize(static_cast<u32>(count));
+    if (!objects.empty()) {
+        std::memcpy(objects.data(), slot + offsetof(KThread, m_sync_object_buffer),
+                    objects.size() * sizeof(u64));
+    }
+    return true;
 }
 
 void KThread::DetachHostState() {

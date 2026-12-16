@@ -136,6 +136,9 @@ public:
 
     void TickGPU(bool is_async);
 
+    /// A stop retries when the producer lock or a command slot is busy.
+    [[nodiscard]] bool TryRunAtBoundary(std::function<void()>&& func);
+
     /// Runs func on the GPU thread once the commands queued before it have been processed.
     void Run(std::function<void()>&& func, bool is_async, bool before_later_reads = false,
              bool on_front = false);

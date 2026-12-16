@@ -452,14 +452,30 @@ std::optional<std::vector<u8>> DmaPusher::SaveWaitingState() const {
     return std::move(out.bytes);
 }
 
-bool DmaPusher::RestoreWaitingState(std::span<const u8> bytes) {
-    Common::SaveState::Unpacker in{bytes};
-    u32 layout{};
+struct WaitingState {
     u32 rank{};
-    u64 address{};
     Engines::Puller::AcquireWait wait{};
     u64 subindex{};
     u64 resume_offset{};
+    std::deque<CommandList> lists;
+    std::vector<DmaPusher::ParkedMethod> parked;
+    u64 method_end{};
+};
+
+bool DmaPusher::RestoreWaitingState(std::span<const u8> bytes, bool apply,
+                                    std::shared_ptr<WaitingState>* prepared) {
+    if (apply && prepared) {
+        if (!*prepared) {
+            return false;
+        }
+        ApplyWaitingState(**prepared);
+        return true;
+    }
+    auto state = std::make_shared<WaitingState>();
+    auto& [rank, wait, subindex, resume_offset, lists, parked, method_end] = *state;
+    Common::SaveState::Unpacker in{bytes};
+    u32 layout{};
+    u64 address{};
     u64 list_count{};
     if (!Unpack(in, layout) || layout != WaitingStateLayout || !Unpack(in, rank) ||
         !Unpack(in, address) || !Unpack(in, wait.value) || !Unpack(in, wait.operation) ||
@@ -469,7 +485,6 @@ bool DmaPusher::RestoreWaitingState(std::span<const u8> bytes) {
         return false;
     }
     wait.address = address;
-    std::deque<CommandList> lists;
     // All lists' words, below one limit before any room for them is made.
     u64 total = 0;
     for (u64 i = 0; i < list_count; ++i) {
@@ -513,7 +528,7 @@ bool DmaPusher::RestoreWaitingState(std::span<const u8> bytes) {
     if (!Unpack(in, parked_count) || parked_count > MaxParkedMethods) {
         return false;
     }
-    std::vector<ParkedMethod> parked(static_cast<size_t>(parked_count));
+    parked.resize(static_cast<size_t>(parked_count));
     for (ParkedMethod& method : parked) {
         u32 non_incrementing{};
         u32 increment_once{};
@@ -523,14 +538,14 @@ bool DmaPusher::RestoreWaitingState(std::span<const u8> bytes) {
             !Unpack(in, increment_once) || !Unpack(in, resume_address)) {
             return false;
         }
-        if (method.subchannel >= MaxSubchannels) {
+        if (method.subchannel >= MaxSubchannels || non_incrementing > 1 || increment_once > 1 ||
+            !FitsCommandHeader(method.method, method.method_count)) {
             return false;
         }
         method.non_incrementing = non_incrementing != 0;
         method.increment_once = increment_once != 0;
         method.resume_address = resume_address;
     }
-    u64 method_end{};
     if (!Unpack(in, method_end) || !in.Done()) {
         return false;
     }
@@ -544,6 +559,16 @@ bool DmaPusher::RestoreWaitingState(std::span<const u8> bytes) {
     if (!position_fits) {
         return false;
     }
+    if (apply) {
+        ApplyWaitingState(*state);
+    } else if (prepared) {
+        *prepared = std::move(state);
+    }
+    return true;
+}
+
+void DmaPusher::ApplyWaitingState(WaitingState& state) {
+    auto& [rank, wait, subindex, resume_offset, lists, parked, method_end] = state;
     // Odd while suspended (CommandList::snapshot_suspensions): the lists count as copied during
     // the suspension, and the resume copies their words from memory.
     if ((suspensions.load(std::memory_order_relaxed) & 1) == 0) {
@@ -553,14 +578,13 @@ bool DmaPusher::RestoreWaitingState(std::span<const u8> bytes) {
     for (CommandList& list : lists) {
         list.snapshot_suspensions = now;
     }
-    dma_pushbuffer = std::move(lists);
+    dma_pushbuffer.swap(lists);
     dma_pushbuffer_subindex = static_cast<size_t>(subindex);
     command_resume_offset = static_cast<size_t>(resume_offset);
     parked_methods = std::move(parked);
     split_method_end = method_end;
     waiting_rank = rank;
     puller.RestoreAcquire(*this, wait);
-    return true;
 }
 
 void DmaPusher::DropWaitingState() {

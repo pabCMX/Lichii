@@ -7,6 +7,7 @@
 #include "core/core.h"
 #include "core/hle/service/cmif_serialization.h"
 #include "core/hle/service/psc/time/system_clock.h"
+#include "core/savestate/host_capture.h"
 
 namespace Service::PSC::Time {
 
@@ -29,6 +30,24 @@ SystemClock::SystemClock(Core::System& system_, SystemClockCore& clock_core, boo
     };
     // clang-format on
     RegisterHandlers(functions);
+}
+
+SystemClock::~SystemClock() {
+    if (m_operation_event_linked) {
+        m_clock_core.UnlinkOperationEvent(*m_operation_event);
+    }
+}
+
+void SystemClock::CaptureHostState(Core::SaveState::HostCapture& capture) {
+    capture.State([this] { return m_operation_event_linked; }, [this](bool linked) {
+        // A handle can predate the installation of the clock's context writer.
+        if (linked && !m_operation_event->IsLinked()) {
+            m_clock_core.RestoreOperationEvent(*m_operation_event);
+        } else if (!linked && m_operation_event->IsLinked()) {
+            m_clock_core.UnlinkOperationEvent(*m_operation_event);
+        }
+        m_operation_event_linked = linked;
+    });
 }
 
 Result SystemClock::GetCurrentTime(Out<s64> out_time) {

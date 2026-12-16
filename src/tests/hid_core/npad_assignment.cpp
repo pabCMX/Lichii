@@ -12,6 +12,7 @@
 #include "core/core_timing.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/kernel.h"
+#include "core/hle/service/am/applet_manager.h"
 #include "core/hle/service/kernel_helpers.h"
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/hid_core.h"
@@ -19,6 +20,9 @@
 #include "hid_core/resources/applet_resource.h"
 #include "hid_core/resources/npad/npad.h"
 #include "hid_core/resources/shared_memory_format.h"
+#include "hid_core/resources/six_axis/six_axis.h"
+#include "tests/audio_core/sysmix_test_context.h"
+#include "tests/core/savestate_packed_entries.h"
 #include "tests/core/system_test_context.h"
 
 TEST_CASE("Newly added Joy-Cons replace the previous Npad assignment mode", "[hid][npad]") {
@@ -146,4 +150,128 @@ TEST_CASE("An applet's supported styles don't outlive it for the application", "
     CHECK(controller->IsConnected());
     CHECK(controller->GetNpadStyleIndex() == NpadStyleIndex::JoyconDual);
     CHECK(state.style_tag.raw == NpadStyleSet::JoyDual);
+}
+
+TEST_CASE("A load restores the applet's input permissions, NPad styles and motion samples",
+          "[hid][savestate]") {
+    using namespace Service::HID;
+    using Core::HID::NpadStyleSet;
+    SysmixTests::Context context;
+    auto& system = context.system;
+    auto& kernel = system.Kernel();
+    Service::KernelHelpers::ServiceContext service{system, "hid-state"};
+    auto applets = std::make_shared<AppletResource>(system);
+    std::recursive_mutex mutex;
+    auto pad = std::make_shared<NPad>(system.HIDCore(), service);
+    pad->SetNpadExternals(applets, &mutex, std::make_shared<HandheldConfig>(), nullptr, nullptr,
+                          nullptr);
+    SixAxis motion{system.HIDCore(), pad};
+    motion.SetAppletResource(applets, &mutex);
+    REQUIRE(motion.Activate().IsSuccess());
+    constexpr u64 game = 1, applet = 2;
+    for (const u64 id : {game, applet}) {
+        REQUIRE(applets->RegisterAppletResourceUserId(id, true).IsSuccess());
+        REQUIRE(applets->CreateAppletResource(id).IsSuccess());
+        REQUIRE(pad->RegisterAppletResourceUserId(id).IsSuccess());
+        REQUIRE(pad->ActivateNpadResource(id).IsSuccess());
+    }
+    auto* controller = system.HIDCore().GetEmulatedController(Core::HID::NpadIdType::Player1);
+    controller->EnableConfiguration();
+    controller->SetNpadStyleIndex(Core::HID::NpadStyleIndex::Fullkey);
+    controller->Connect(true);
+    controller->DisableConfiguration();
+    REQUIRE(pad->SetSupportedNpadStyleSet(kernel, game, NpadStyleSet::Fullkey).IsSuccess());
+    applets->EnableTouchScreen(game, false);
+    const auto previous = Settings::values.motion_enabled.GetValue();
+    SCOPE_EXIT {
+        Settings::values.motion_enabled.SetValue(previous);
+    };
+    Settings::values.motion_enabled.SetValue(true);
+    const auto sample = [&] {
+        motion.OnUpdate(system.CoreTiming());
+        const auto& state = applets->GetAruidData(game)->shared_memory_format->npad.npad_entry[0];
+        return state.internal_state.sixaxis_fullkey_lifo.lifo.ReadCurrentEntry().state.accel[2];
+    };
+    const auto z = sample();
+    REQUIRE(z != -1.0f);
+    auto& manager = system.GetAppletManager();
+    manager.OperationModeChanged();
+    Core::SaveState::Test::PackedEntries saved;
+    Core::SaveState::HostCapture capture{saved};
+    const auto visit = [&] {
+        applets->CaptureInputPermissions(capture);
+        motion.CaptureHostState(capture);
+        pad->CaptureStyles(capture);
+    };
+    visit();
+    REQUIRE(motion.SetSixAxisEnabled({Core::HID::NpadStyleIndex::Fullkey, 0}, false).IsSuccess());
+    REQUIRE(sample() == -1.0f);
+    applets->EnableTouchScreen(game, true);
+    applets->EnablePadInput(game, false);
+    applets->EnableSixAxisSensor(game, false);
+    REQUIRE(pad->SetSupportedNpadStyleSet(kernel, game, NpadStyleSet::All).IsSuccess());
+    int callbacks{};
+    const int key = controller->SetCallback({.on_change = [&](auto) { ++callbacks; },
+                                             .is_npad_service = true});
+    SCOPE_EXIT {
+        controller->DeleteCallback(key);
+    };
+    REQUIRE(pad->SetSupportedNpadStyleSet(kernel, applet, NpadStyleSet::JoyDual).IsSuccess());
+    REQUIRE(controller->GetNpadStyleIndex() == Core::HID::NpadStyleIndex::JoyconDual);
+    REQUIRE(callbacks > 0);
+    callbacks = 0;
+    saved.loading = true;
+    visit();
+    REQUIRE(saved.ok);
+    CHECK(callbacks == 0);
+    CHECK(controller->GetNpadStyleIndex() == Core::HID::NpadStyleIndex::Fullkey);
+    CHECK(controller->IsConnected());
+    const auto& flag = applets->GetAruidData(game)->flag;
+    CHECK(flag.enable_pad_input.Value() == 1);
+    CHECK(flag.enable_six_axis_sensor.Value() == 1);
+    CHECK(flag.enable_touchscreen.Value() == 0);
+    CHECK(applets->GetAruidData(applet)->flag.enable_touchscreen.Value() == 1);
+    NpadStyleSet styles{};
+    REQUIRE(pad->GetSupportedNpadStyleSet(kernel, game, styles).IsSuccess());
+    CHECK(styles == NpadStyleSet::Fullkey);
+    REQUIRE(pad->GetSupportedNpadStyleSet(kernel, applet, styles).IsSuccess());
+    CHECK(styles == NpadStyleSet::None);
+    CHECK(system.HIDCore().GetSupportedStyleTag().raw == NpadStyleSet::Fullkey);
+    CHECK(sample() == z);
+
+    // The player changed the dock mode after the save. The load restores what the game set
+    // and keeps the controllers of this machine.
+    {
+        const auto mode = Settings::values.use_docked_mode.GetValue();
+        SCOPE_EXIT {
+            Settings::values.use_docked_mode.SetValue(mode);
+            manager.OperationModeChanged();
+        };
+        Settings::values.use_docked_mode.SetValue(Settings::IsDockedMode()
+                                                      ? Settings::ConsoleMode::Handheld
+                                                      : Settings::ConsoleMode::Docked);
+        manager.OperationModeChanged();
+        REQUIRE(pad->SetSupportedNpadStyleSet(kernel, game, NpadStyleSet::All).IsSuccess());
+        REQUIRE(pad->SetSupportedNpadStyleSet(kernel, applet, NpadStyleSet::JoyDual).IsSuccess());
+        REQUIRE(controller->GetNpadStyleIndex() == Core::HID::NpadStyleIndex::JoyconDual);
+        saved.next = 0;
+        visit();
+        CHECK(saved.ok);
+        CHECK(controller->GetNpadStyleIndex() == Core::HID::NpadStyleIndex::JoyconDual);
+        REQUIRE(pad->GetSupportedNpadStyleSet(kernel, game, styles).IsSuccess());
+        CHECK(styles == NpadStyleSet::Fullkey);
+    }
+
+    // The player connected a second controller after the save. It stays connected.
+    auto* second = system.HIDCore().GetEmulatedController(Core::HID::NpadIdType::Player2);
+    REQUIRE_FALSE(second->IsConnected());
+    second->EnableConfiguration();
+    second->SetNpadStyleIndex(Core::HID::NpadStyleIndex::Fullkey);
+    second->Connect(true);
+    second->DisableConfiguration();
+    REQUIRE(second->IsConnected());
+    saved.next = 0;
+    visit();
+    CHECK(saved.ok);
+    CHECK(second->IsConnected());
 }

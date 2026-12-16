@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -43,6 +44,7 @@
 #include "core/internal_network/network.h"
 #include "core/internal_network/socket_proxy.h"
 #include "core/internal_network/sockets.h"
+#include "core/memory.h"
 #include "core/memory.h"
 #include "core/savestate/host_capture.h"
 #include "core/savestate/manager.h"
@@ -589,6 +591,86 @@ public:
         return true;
     }
 
+    std::vector<u8> RestartablePoll(HLERequestContext& ctx) {
+        if (ctx.GetCommand() != 6) {
+            return {};
+        }
+        std::scoped_lock lock{mutex};
+        const auto& request = requests.at(&ctx).request;
+        if (request.pollfds.empty() || request.deadline != SelectClock::time_point::max()) {
+            return {};
+        }
+        const auto words = ctx.RequestWords();
+        const auto args = ctx.ReadBuffer();
+        const size_t size = request.pollfds.size() * sizeof(PollFD);
+        if (args.size() < size || std::memcmp(args.data(), request.pollfds.data(), size) != 0) {
+            return {};
+        }
+        auto& thread = ctx.GetThread();
+        std::vector<u8> bytes(words.size_bytes() + size);
+        if (!thread.GetOwnerProcess()->GetMemory().ReadBlockUnsafe(
+                thread.GetTlsAddress(), bytes.data(), words.size_bytes()) ||
+            std::memcmp(bytes.data(), words.data(), words.size_bytes()) != 0) {
+            return {};
+        }
+        std::memcpy(bytes.data() + words.size_bytes(), args.data(), size);
+        return bytes;
+    }
+
+    void RearmPoll(HLERequestContext& ctx) {
+        std::scoped_lock lock{mutex};
+        auto& deferred = requests.at(&ctx);
+        deferred.armed = true;
+        deferred.wait.recheck = SelectClock::time_point::min();
+        Wake();
+    }
+
+    void Capture(Core::SaveState::HostCapture& capture, HLERequestContext& ctx) {
+        std::scoped_lock lock{mutex};
+        auto& deferred = requests.at(&ctx);
+        auto& request = deferred.request;
+        capture.RequireSame("select sets", request.fd_sets);
+        std::vector<std::pair<s32, u16>> polls;
+        for (const auto& poll : request.pollfds) {
+            polls.emplace_back(poll.fd, static_cast<u16>(poll.events));
+        }
+        capture.RequireSame("poll descriptors", polls);
+        capture.Copy(request.messages_done, request.message_offset, request.reply);
+        // A read or write must still fail if its descriptor closed before the save.
+        // A matching request needs the generation of the newly installed table.
+        for (auto& entry : deferred.wait.entries) {
+            if (!entry.generation) {
+                continue;
+            }
+            std::scoped_lock table_lock{file_descriptors_mutex};
+            const u64 current = file_descriptor_generations[entry.fd];
+            capture.State([&] { return u8{current == *entry.generation}; }, [&](u8 open) {
+                request.file_descriptor_generation = open ? current : current - 1;
+                entry.generation = request.file_descriptor_generation;
+            });
+        }
+        using namespace std::chrono;
+        capture.State(
+            [&]() -> s64 {
+                if (request.deadline == SelectClock::time_point::max()) {
+                    return -1;
+                }
+                const auto left = duration_cast<microseconds>(request.deadline - SelectClock::now());
+                return (std::max)(s64{}, static_cast<s64>(left.count()));
+            },
+            [&](s64 remaining) {
+                constexpr auto limit = seconds{(std::numeric_limits<s32>::max)()} + seconds{1};
+                request.deadline = remaining < 0 || microseconds{remaining} >= limit
+                                       ? SelectClock::time_point::max()
+                                       : SelectClock::now() + microseconds{remaining};
+                // Recheck even a wait that signalled just before the load.
+                // The notifier cannot signal the kernel until the gate opens.
+                deferred.armed = true;
+                deferred.wait.recheck = SelectClock::time_point::min();
+                Wake();
+            });
+    }
+
     /// Forgets the deferred request of a context the server manager retires, as its client closed
     /// the session.
     void Cancel(const HLERequestContext& ctx) {
@@ -1002,7 +1084,7 @@ void BSD_USA::SocketExempt(HLERequestContext& ctx) {
 
     auto [fd, bsd_errno] = SocketImpl(Domain(domain), Type(type), Protocol(protocol));
     if (bsd_errno == Errno::SUCCESS) {
-        bsd_errno = ShutdownImpl(fd, 0);
+        bsd_errno = ShutdownImpl(CopyDescriptor(fd), 0);
     }
 
     IPC::ResponseBuilder rb{ctx, 4};
@@ -1282,7 +1364,7 @@ void BSD_USA::SetSockOpt(HLERequestContext& ctx) {
               static_cast<u32>(optname), optval.size());
 
     const auto descriptor = CopyDescriptor(fd);
-    const Errno bsd_errno = SetSockOptImpl(fd, level, optname, optval);
+    const Errno bsd_errno = SetSockOptImpl(descriptor, level, optname, optval);
     if (bsd_errno == Errno::SUCCESS && descriptor && descriptor->socket) {
         MarkSetUp(descriptor->socket);
     }
@@ -1301,7 +1383,7 @@ void BSD_USA::Shutdown(HLERequestContext& ctx) {
     LOG_DEBUG(Service, "called. fd={} how={}", fd, how);
 
     const auto descriptor = CopyDescriptor(fd);
-    const Errno bsd_errno = ShutdownImpl(fd, how);
+    const Errno bsd_errno = ShutdownImpl(descriptor, how);
     // Also a failed shutdown: on Linux it can still shut the socket's sending side.
     if (descriptor && descriptor->socket) {
         MarkSetUp(descriptor->socket);
@@ -2482,8 +2564,8 @@ Errno BSD_USA::GetSockOptImpl(s32 fd, u32 level, OptName optname, std::vector<u8
     }
 }
 
-Errno BSD_USA::SetSockOptImpl(s32 fd, u32 level, OptName optname, std::span<const u8> optval) {
-    const auto descriptor = CopyDescriptor(fd);
+Errno BSD_USA::SetSockOptImpl(const std::optional<FileDescriptor>& descriptor, u32 level,
+                              OptName optname, std::span<const u8> optval) {
     if (!descriptor) {
         return Errno::BADF;
     }
@@ -2609,8 +2691,7 @@ void BSD_USA::StoreSockOpt(const std::shared_ptr<Network::SocketBase>& socket, u
     }
 }
 
-Errno BSD_USA::ShutdownImpl(s32 fd, s32 how) {
-    const auto descriptor = CopyDescriptor(fd);
+Errno BSD_USA::ShutdownImpl(const std::optional<FileDescriptor>& descriptor, s32 how) {
     if (!descriptor) {
         return Errno::BADF;
     }
@@ -3271,40 +3352,21 @@ std::vector<BSD_USA::SavedDescriptor> BSD_USA::SaveDescriptors() {
     return saved;
 }
 
-void BSD_USA::LoadDescriptors(const std::vector<SavedDescriptor>& saved) {
-    // What this machine has goes. Every slot gets a new generation and every eventfd a new
-    // version, so that a request deferred on a descriptor of the time before ends.
-    // A socket closes with its last reference: a host poll of the select notifier can still
-    // hold one.
-    std::vector<std::shared_ptr<EventFdState>> old_event_fds;
-    std::scoped_lock lock{file_descriptors_mutex};
-    for (size_t fd = 0; fd < file_descriptors.size(); ++fd) {
-        ++file_descriptor_generations[fd];
-        std::optional<FileDescriptor>& descriptor = file_descriptors[fd];
-        if (!descriptor) {
-            continue;
-        }
-        if (descriptor->event_fd) {
-            descriptor->event_fd->DescriptorClosed();
-            if (std::ranges::find(old_event_fds, descriptor->event_fd) == old_event_fds.end()) {
-                old_event_fds.push_back(descriptor->event_fd);
-            }
-        }
-        descriptor.reset();
-    }
-    for (const auto& state : old_event_fds) {
-        state->Close();
-    }
+std::function<void()> BSD_USA::PrepareDescriptors(const std::vector<SavedDescriptor>& saved) {
+    auto table = std::make_shared<decltype(file_descriptors)>();
+    auto& next = *table;
     // The saved ones, as new host objects. A duplicate shares the object of its group.
     for (const SavedDescriptor& entry : saved) {
-        if (entry.fd < 0 || static_cast<size_t>(entry.fd) >= file_descriptors.size()) {
-            continue;
+        if (entry.fd < 0 || static_cast<size_t>(entry.fd) >= next.size() || next[entry.fd]) {
+            throw std::runtime_error("Save state has an invalid socket descriptor");
         }
         FileDescriptor descriptor;
-        if (entry.group != entry.fd && entry.group >= 0 &&
-            static_cast<size_t>(entry.group) < file_descriptors.size() &&
-            file_descriptors[entry.group]) {
-            descriptor = *file_descriptors[entry.group];
+        if (entry.group != entry.fd) {
+            if (entry.group < 0 || entry.group >= entry.fd || !next[entry.group] ||
+                !next[entry.group]->event_fd || !entry.is_event_fd) {
+                throw std::runtime_error("Save state has an invalid eventfd group");
+            }
+            descriptor = *next[entry.group];
         } else if (entry.is_event_fd != 0) {
             auto state = std::make_shared<EventFdState>();
             state->counter = entry.counter;
@@ -3319,13 +3381,12 @@ void BSD_USA::LoadDescriptors(const std::vector<SavedDescriptor>& saved) {
                                    Translate(static_cast<Type>(entry.type)),
                                    Translate(static_cast<Protocol>(entry.protocol)));
             if (made != Network::Errno::SUCCESS) {
-                // The guest's descriptor stays, as a socket that reads closed.
-                LOG_WARNING(Service, "Save state load: socket fd={} cannot be made again ({})",
-                            entry.fd, static_cast<int>(made));
-                descriptor.socket_closed = true;
-                descriptor.host_failed = true;
-            } else if ((static_cast<u32>(entry.flags) & Network::FLAG_O_NONBLOCK) != 0) {
-                socket->SetNonBlock(true);
+                throw std::runtime_error(fmt::format("Cannot restore socket {} ({})", entry.fd,
+                                                     static_cast<int>(made)));
+            }
+            if ((static_cast<u32>(entry.flags) & Network::FLAG_O_NONBLOCK) != 0 &&
+                socket->SetNonBlock(true) != Network::Errno::SUCCESS) {
+                throw std::runtime_error(fmt::format("Cannot make socket {} nonblocking", entry.fd));
             }
             descriptor.socket = std::move(socket);
         }
@@ -3338,13 +3399,39 @@ void BSD_USA::LoadDescriptors(const std::vector<SavedDescriptor>& saved) {
             descriptor.send_timeout = entry.send_timeout;
             descriptor.is_connection_based = entry.is_connection_based != 0;
         }
-        file_descriptors[entry.fd] = std::move(descriptor);
+        next[entry.fd] = std::move(descriptor);
     }
+
+    // Publish the table only after all host sockets are ready. A notifier poll can still
+    // hold the old sockets until it returns.
+    return [table = std::move(table)] {
+        std::scoped_lock lock{file_descriptors_mutex};
+        file_descriptors.swap(*table);
+        for (size_t fd = 0; fd < table->size(); ++fd) {
+            ++file_descriptor_generations[fd];
+            const auto& old = (*table)[fd];
+            if (old && old->event_fd) {
+                old->event_fd->DescriptorClosed();
+                old->event_fd->Close();
+            }
+        }
+    };
+}
+
+std::vector<u8> BSD_USA::RestartablePoll(HLERequestContext& ctx) {
+    return select_notifier->RestartablePoll(ctx);
+}
+
+void BSD_USA::RearmPoll(HLERequestContext& ctx) {
+    select_notifier->RearmPoll(ctx);
+}
+
+void BSD_USA::CaptureDeferred(Core::SaveState::HostCapture& capture, HLERequestContext& ctx) {
+    select_notifier->Capture(capture, ctx);
 }
 
 void BSD_USA::CaptureDescriptors(Core::SaveState::HostCapture& capture) {
-    capture.State([] { return SaveDescriptors(); },
-                  [](const std::vector<SavedDescriptor>& saved) { LoadDescriptors(saved); });
+    capture.PreparedState(SaveDescriptors, PrepareDescriptors);
 }
 
 std::pair<s32, Errno> BSD_USA::EventFdImpl(u64 initval, u32 flags) {

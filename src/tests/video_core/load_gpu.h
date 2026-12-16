@@ -14,7 +14,10 @@ struct LoadGpu {
     Core::System& system;
     Kernel::KProcess& process;
     Core::Asid asid;
+    std::vector<u8> inline_data;
     std::function<void()> drain;
+    std::function<bool()> can_tick;
+    std::function<VideoCore::GuestImageStats()> flush_images;
     std::function<VideoCore::GuestImageStats()> drop_images;
     std::function<bool(DAddr, u64)> cpu_write;
     std::function<void(DAddr, u64)> gather;

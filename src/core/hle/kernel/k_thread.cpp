@@ -272,13 +272,6 @@ namespace Kernel {
         return queue;
     }
 
-    void KThread::RebuildHostContext(std::function<void()>&& entry, KThreadQueue* wait_queue) {
-        m_host_context = std::make_shared<Common::Fiber>(std::move(entry));
-        if (wait_queue != nullptr) {
-            m_wait_queue = wait_queue;
-        }
-    }
-
     Result KThread::InitializeThread(KernelCore& kernel, KThread* thread, KThreadFunction func, uintptr_t arg,
                                      KProcessAddress user_stack_top, s32 prio, s32 core,
                                      KProcess* owner, ThreadType type,

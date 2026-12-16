@@ -6,6 +6,7 @@
 #pragma once
 
 #include <array>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -75,6 +76,11 @@ public:
     /// bsd:a share the table, so it is captured once. A load replaces the table with the saved
     /// eventfds and sockets, as new host objects.
     static void CaptureDescriptors(Core::SaveState::HostCapture& capture);
+    // An indefinite poll has no progress or deadline. It can run again from
+    // guest memory if its message and poll descriptors are still there.
+    std::vector<u8> RestartablePoll(HLERequestContext& ctx);
+    void RearmPoll(HLERequestContext& ctx);
+    void CaptureDeferred(Core::SaveState::HostCapture& capture, HLERequestContext& ctx) override;
 
 private:
     /// Maximum number of file descriptors
@@ -140,7 +146,7 @@ private:
     /// Marks every descriptor of `socket` as set up (FileDescriptor::set_up).
     static void MarkSetUp(const std::shared_ptr<Network::SocketBase>& socket);
     static std::vector<SavedDescriptor> SaveDescriptors();
-    static void LoadDescriptors(const std::vector<SavedDescriptor>& saved);
+    static std::function<void()> PrepareDescriptors(const std::vector<SavedDescriptor>& saved);
 
     /// What a deferred Select, Poll, RecvMMsg, SendMMsg, Read or Write goes on with when retried.
     struct SelectRequest;
@@ -268,12 +274,13 @@ private:
     Errno ListenImpl(s32 fd, s32 backlog);
     std::pair<s32, Errno> FcntlImpl(s32 fd, FcntlCmd cmd, s32 arg);
     Errno GetSockOptImpl(s32 fd, u32 level, OptName optname, std::vector<u8>& optval);
-    Errno SetSockOptImpl(s32 fd, u32 level, OptName optname, std::span<const u8> optval);
+    Errno SetSockOptImpl(const std::optional<FileDescriptor>& descriptor, u32 level,
+                         OptName optname, std::span<const u8> optval);
     /// Keeps optval as the value of an option the host does not take, for getsockopt to read back
     /// on socket and its duplicates.
     void StoreSockOpt(const std::shared_ptr<Network::SocketBase>& socket, u32 level,
                       OptName optname, std::span<const u8> optval);
-    Errno ShutdownImpl(s32 fd, s32 how);
+    Errno ShutdownImpl(const std::optional<FileDescriptor>& descriptor, s32 how);
     std::pair<s32, Errno> RecvImpl(s32 fd, u32 flags, std::vector<u8>& message);
     std::pair<s32, Errno> RecvFromImpl(s32 fd, u32 flags, std::vector<u8>& message,
                                        std::vector<u8>& addr);

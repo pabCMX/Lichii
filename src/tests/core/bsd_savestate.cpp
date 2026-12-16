@@ -6,8 +6,13 @@
 #include <cstring>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <thread>
 #include <vector>
+
+#ifdef __linux__
+#include <sys/resource.h>
+#endif
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -17,6 +22,7 @@
 #include "core/internal_network/network.h"
 #include "core/savestate/host_capture.h"
 #include "core/savestate/host_only.h"
+#include "core/savestate/service_capture.h"
 #include "tests/audio_core/sysmix_test_context.h"
 #include "tests/core/savestate_packed_entries.h"
 
@@ -28,6 +34,25 @@ struct Reply {
 };
 
 } // namespace
+
+TEST_CASE("A saved poll can return to a session that has replied", "[sockets][savestate]") {
+    using namespace Core::SaveState;
+    Test::PackedEntries entries;
+    HostCapture capture{entries};
+    const IdlePolls poll{{8, {176, {1, 0, 0, 0}}}};
+    CaptureIdlePolls(capture, poll, {});
+    entries.loading = true;
+    u64 queued{};
+    const PollRestorers sessions{{8, [&](u64 thread) { queued = thread; }}};
+    CaptureIdlePolls(capture, {}, sessions);
+    REQUIRE(entries.ok);
+    CHECK(queued == 176);
+    entries.next = 0;
+    queued = 0;
+    CaptureIdlePolls(capture, {{8, {177, {1, 0, 0, 0}}}}, sessions);
+    CHECK_FALSE(entries.ok);
+    CHECK(queued == 0);
+}
 
 TEST_CASE("A save state puts back the socket descriptors of an idle game", "[sockets][savestate]") {
     Network::NetworkInstance network_instance;
@@ -44,24 +69,27 @@ TEST_CASE("A save state puts back the socket descriptors of an idle game", "[soc
     };
     std::optional<std::jthread> server_thread;
     Service::ServerManager server{context.system};
-    std::optional<Service::Sockets::BSD_USA> service;
+    std::shared_ptr<Service::Sockets::BSD_USA> service;
     kernel
         .RunOnHostCoreProcess("bsd-savestate-notifier",
                               [&] {
-                                  service.emplace(context.system, "bsd:s", false,
-                                                  Service::Sockets::BSD_USA::CreateSelectNotifier(
-                                                      context.system, server));
+                                  service = std::make_shared<Service::Sockets::BSD_USA>(
+                                      context.system, "bsd:s", false,
+                                      Service::Sockets::BSD_USA::CreateSelectNotifier(
+                                          context.system, server));
                               })
         .join();
     server_thread.emplace(
         kernel.RunOnHostCoreProcess("bsd-savestate-test", [&] { server.LoopProcess(); }));
     auto manager = std::make_shared<Service::SessionRequestManager>(kernel, server);
 
+    manager->SetSessionHandler(service);
+
     constexpr u64 InAddress = SysmixTests::Context::Base;
     constexpr u64 OutAddress = SysmixTests::Context::Base + 0x100;
     u8* const out_bytes = context.backing + 0x100;
-    const auto call = [&](u32 command, std::span<const u32> raw, std::span<const u8> in,
-                          u32 out_size) {
+    const auto prepare = [&](Service::HLERequestContext& request, u32 command,
+                             std::span<const u32> raw, std::span<const u8> in, u32 out_size) {
         std::copy(in.begin(), in.end(), context.backing);
         std::fill_n(out_bytes, 0x100, u8{0xa5});
 
@@ -88,9 +116,13 @@ TEST_CASE("A save state puts back the socket descriptors of an idle game", "[soc
         words[14] = command;
         std::copy(raw.begin(), raw.end(), words.begin() + 16);
 
-        Service::HLERequestContext request{kernel, context.Memory(), nullptr, &client};
         request.SetSessionRequestManager(manager);
         REQUIRE(request.PopulateFromIncomingCommandBuffer(words.data()).IsSuccess());
+    };
+    const auto call = [&](u32 command, std::span<const u32> raw, std::span<const u8> in,
+                          u32 out_size) {
+        Service::HLERequestContext request{kernel, context.Memory(), nullptr, &client};
+        prepare(request, command, raw, in, out_size);
         service->InvokeRequest(request);
         REQUIRE(request.CommandBuffer()[4] == 0x4f434653);
         REQUIRE(request.CommandBuffer()[6] == ResultSuccess.raw);
@@ -112,6 +144,72 @@ TEST_CASE("A save state puts back the socket descriptors of an idle game", "[soc
         std::memcpy(bytes.data(), &value, sizeof(value));
         return call(Write, std::array{fd}, bytes, 0).ret;
     };
+
+    // An idle poll survives a load and wakes on the restored eventfd.
+    {
+        const Reply event = call(EventFd, std::array<u32, 4>{6, 0, 0, 0}, {}, 0);
+        REQUIRE(event.ret == 0);
+        const std::array<u8, 8> pollfd{0, 0, 0, 0, 1, 0, 0, 0};
+        Service::HLERequestContext poll{kernel, context.Memory(), nullptr, &client};
+        prepare(poll, 6, std::array<u32, 2>{1, 0xffffffff}, pollfd, 8);
+        service->InvokeRequest(poll);
+        REQUIRE(poll.GetIsDeferred());
+        Core::SaveState::Test::PackedEntries entries;
+        Core::SaveState::HostCapture capture{entries};
+        const auto visit = [&](u64 place) {
+            Service::Sockets::BSD_USA::CaptureDescriptors(capture);
+            Core::SaveState::CaptureDeferredRequest(capture, place, poll);
+        };
+        visit(8);
+        REQUIRE(write_counter(0, 1) == 8);
+        entries.loading = true;
+        visit(8);
+        REQUIRE(entries.ok);
+        poll.SetIsDeferred(false);
+        service->InvokeRequest(poll);
+        REQUIRE(poll.GetIsDeferred());
+        entries.next = 0;
+        visit(16);
+        CHECK_FALSE(entries.ok);
+        REQUIRE(write_counter(0, 1) == 8);
+        poll.SetIsDeferred(false);
+        service->InvokeRequest(poll);
+        CHECK_FALSE(poll.GetIsDeferred());
+        CHECK(poll.CommandBuffer()[8] == 1);
+        CHECK(out_bytes[6] == 1);
+        REQUIRE(call(Close, std::array{0u}, {}, 0).ret == 0);
+    }
+    const Reply blocking = call(EventFd, std::array<u32, 4>{}, {}, 0);
+    REQUIRE(blocking.ret >= 0);
+    const u32 blocking_fd = static_cast<u32>(blocking.ret);
+    Service::HLERequestContext pending{kernel, context.Memory(), nullptr, &client};
+    prepare(pending, Read, std::array{blocking_fd}, {}, 8);
+    service->InvokeRequest(pending);
+    REQUIRE(pending.GetIsDeferred());
+    auto& checks = Core::SaveState::HostOnlyChecks::Get();
+    CHECK_FALSE(checks.FirstReason().has_value());
+    CHECK_FALSE(checks.EndForLoad().has_value());
+    Core::SaveState::Test::PackedEntries waiting;
+    Core::SaveState::HostCapture wait_capture{waiting};
+    const auto visit_wait = [&] {
+        Service::Sockets::BSD_USA::CaptureDescriptors(wait_capture);
+        Core::SaveState::CaptureDeferredRequest(wait_capture, 8, pending);
+    };
+    visit_wait();
+    REQUIRE(write_counter(blocking_fd, 2) == 8);
+    waiting.loading = true;
+    visit_wait();
+    REQUIRE(waiting.ok);
+    pending.SetIsDeferred(false);
+    service->InvokeRequest(pending);
+    REQUIRE(pending.GetIsDeferred());
+    REQUIRE(write_counter(blocking_fd, 1) == 8);
+    pending.SetIsDeferred(false);
+    service->InvokeRequest(pending);
+    CHECK_FALSE(pending.GetIsDeferred());
+    CHECK(pending.CommandBuffer()[8] == 8);
+    CHECK_FALSE(checks.FirstReason().has_value());
+    REQUIRE(call(Close, std::array{blocking_fd}, {}, 0).ret == 0);
 
     const Reply event = call(EventFd, std::array<u32, 4>{NonBlock, 0, 3, 0}, {}, 0);
     REQUIRE(event.ret >= 0);
@@ -136,8 +234,40 @@ TEST_CASE("A save state puts back the socket descriptors of an idle game", "[soc
     REQUIRE(static_cast<u32>(later.ret) != event_fd);
     REQUIRE(static_cast<u32>(later.ret) != socket_fd);
 
+#ifdef __linux__
+    // Exhaust host descriptors for the restore. It must leave the live table intact.
+    {
+        rlimit original{};
+        REQUIRE(getrlimit(RLIMIT_NOFILE, &original) == 0);
+        const rlimit limit{0, original.rlim_max};
+        saved.preparing = true;
+        {
+            REQUIRE(setrlimit(RLIMIT_NOFILE, &limit) == 0);
+            SCOPE_EXIT {
+                setrlimit(RLIMIT_NOFILE, &original);
+            };
+            REQUIRE_THROWS_AS(Service::Sockets::BSD_USA::CaptureDescriptors(capture),
+                              std::runtime_error);
+        }
+        CHECK(read_counter(event_fd) == std::optional<u64>{8});
+        CHECK(read_counter(static_cast<u32>(later.ret)) == std::optional<u64>{1});
+        saved.next = 0;
+        Service::Sockets::BSD_USA::CaptureDescriptors(capture);
+        REQUIRE(saved.prepared);
+        REQUIRE(write_counter(event_fd, 6) == 8);
+        CHECK(read_counter(event_fd) == std::optional<u64>{6});
+        // No descriptor is available to open a second socket during installation.
+        REQUIRE(setrlimit(RLIMIT_NOFILE, &limit) == 0);
+        SCOPE_EXIT {
+            setrlimit(RLIMIT_NOFILE, &original);
+        };
+        saved.prepared();
+        saved.prepared = {};
+    }
+#else
     saved.loading = true;
     Service::Sockets::BSD_USA::CaptureDescriptors(capture);
+#endif
     REQUIRE(saved.ok);
     CHECK(read_counter(event_fd) == std::optional<u64>{3});
     CHECK(read_counter(event_fd) == std::nullopt);

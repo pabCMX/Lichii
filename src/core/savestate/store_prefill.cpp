@@ -3,6 +3,7 @@
 
 #include <string>
 #include <system_error>
+#include <utility>
 
 #include "common/logging.h"
 #include "common/thread.h"
@@ -64,9 +65,10 @@ nlohmann::json PassJson(u32 pass, const Common::SaveState::PrefillStats& stats, 
 
 bool StoreRootHasState(const std::filesystem::path& store_root) {
     std::error_code ec;
-    for (const auto& entry : std::filesystem::directory_iterator{store_root, ec}) {
-        if (!entry.path().filename().string().starts_with('#') && entry.is_directory(ec) &&
-            HasStateFiles(entry.path())) {
+    for (std::filesystem::directory_iterator it{store_root, ec}, end; !ec && it != end;
+         it.increment(ec)) {
+        if (!it->path().filename().native().starts_with('#') && it->is_directory(ec) &&
+            HasStateFiles(it->path())) {
             return true;
         }
     }
@@ -100,9 +102,9 @@ void StorePrefill::Start(const std::filesystem::path& store_root) {
     if (started) {
         return;
     }
-    started = true;
     ended = false;
     running_pass = false;
+    held = false;
     history.clear();
     ends = 0;
     root = store_root;
@@ -113,7 +115,19 @@ void StorePrefill::Start(const std::filesystem::path& store_root) {
     whole_passes = 0;
     added_bytes = 0;
     error.clear();
-    thread = std::jthread{[this, store_root](std::stop_token stop) { Run(stop, store_root); }};
+    thread = std::jthread{[this, store_root](std::stop_token stop) {
+        try {
+            Run(stop, store_root);
+        } catch (...) {
+            {
+                std::scoped_lock lock{mutex};
+                running_pass = false;
+            }
+            wake.notify_all();
+            LOG_WARNING(Core, "Save state pre-fill stopped after an exception");
+        }
+    }};
+    started = true;
 }
 
 bool StorePrefill::WaitUntil(std::stop_token stop, Clock::time_point until, u64 seen_ends) {
@@ -133,7 +147,10 @@ void StorePrefill::Run(std::stop_token stop, std::filesystem::path store_root) {
     for (u32 pass = 1; !stop.stop_requested();) {
         u64 seen_ends = 0;
         {
-            std::scoped_lock lock{mutex};
+            std::unique_lock lock{mutex};
+            if (held && !wake.wait(lock, stop, [this] { return !held; })) {
+                return;
+            }
             if (ended) {
                 return;
             }
@@ -147,75 +164,88 @@ void StorePrefill::Run(std::stop_token stop, std::filesystem::path store_root) {
         if (!WaitUntil(stop, next, seen_ends)) {
             continue;
         }
-        // Only a game that has a state. A save makes one.
-        if (!StoreRootHasState(store_root)) {
-            next = Clock::now() + timing.interval;
-            continue;
+        try {
+            RunPass(stop, store_root, seen_ends, pass);
+        } catch (const std::exception& e) {
+            {
+                std::scoped_lock lock{mutex};
+                running_pass = false;
+                error = e.what();
+            }
+            wake.notify_all();
+            LOG_WARNING(Core, "Save state pre-fill failed: {}", e.what());
         }
-        const Memory guest = memory();
-        Common::SaveState::PrefillOptions options = timing.options;
-        options.pass = pass;
-        history.resize(guest.backing_size / PageSize);
-        options.history = history;
-        std::stop_token pass_token;
-        double since_last_s = 0.0;
-        {
-            std::scoped_lock lock{mutex};
-            if (ended) {
-                return;
-            }
-            if (ends != seen_ends) {
-                // A save or a load came meanwhile: the loop's head moves `next`.
-                continue;
-            }
-            pass_stop = std::stop_source{};
-            pass_token = pass_stop.get_token();
-            running_pass = true;
-            since_last_s = Seconds(Clock::now() - last_end);
-        }
-        // The end of the session ends the pass too.
-        const std::stop_callback end_pass{stop, [this] { pass_stop.request_stop(); }};
-        Common::SaveState::PrefillStats stats;
-        std::string pass_error;
-        const double at_s = Seconds(Clock::now() - start_time);
-        const bool ok = Common::SaveState::PrefillMemoryStore(store_root, guest.base, guest.ranges,
-                                                              options, stats, pass_token,
-                                                              pass_error);
-        nlohmann::json report = PassJson(pass, stats, at_s, since_last_s);
-        LOG_INFO(Core, "Save state pre-fill of {}: {}", store_root.generic_string(), report.dump());
-        {
-            std::scoped_lock lock{mutex};
-            running_pass = false;
-            passes.push_back(std::move(report));
-            if (passes.size() > ReportedPasses) {
-                passes.erase(passes.begin());
-            }
-            ++pass_count;
-            added_bytes += stats.added_bytes;
-            if (stats.whole) {
-                ++whole_passes;
-                last_whole_end = Clock::now();
-            }
-            if (ends == seen_ends) {
-                last_end = Clock::now();
-            }
-            if (!ok) {
-                error = pass_error;
-            } else if (stats.no_disk) {
-                error = "too little free disk space";
-            } else if (stats.whole) {
-                error.clear();
-            }
-        }
-        wake.notify_all();
-        ++pass;
-        if (!ok) {
-            LOG_WARNING(Core, "Save state pre-fill of {} stops: {}", store_root.generic_string(),
-                        pass_error);
+        // Retry storage failures at the ordinary interval.
+        next = Clock::now() + timing.interval;
+    }
+}
+
+void StorePrefill::RunPass(std::stop_token stop, const std::filesystem::path& store_root,
+                           u64 seen_ends, u32& pass) {
+    // Only a game that has a state. A save makes one.
+    if (!StoreRootHasState(store_root)) {
+        return;
+    }
+    std::stop_token pass_token;
+    double since_last_s = 0.0;
+    {
+        std::scoped_lock lock{mutex};
+        if (ended) {
             return;
         }
-        // After too little free disk space, the next pass looks again.
-        next = Clock::now() + timing.interval;
+        if (held || ends != seen_ends) {
+            // End may have set the hold while this pass waited for its interval.
+            return;
+        }
+        pass_stop = std::stop_source{};
+        pass_token = pass_stop.get_token();
+        running_pass = true;
+        since_last_s = Seconds(Clock::now() - last_end);
+    }
+    const Memory guest = memory();
+    Common::SaveState::PrefillOptions options = timing.options;
+    options.pass = pass;
+    history.resize(guest.backing_size / PageSize);
+    options.history = history;
+    // The end of the session ends the pass too.
+    const std::stop_callback end_pass{stop, [this] { pass_stop.request_stop(); }};
+    Common::SaveState::PrefillStats stats;
+    std::string pass_error;
+    const double at_s = Seconds(Clock::now() - start_time);
+    const bool ok = Common::SaveState::PrefillMemoryStore(store_root, guest.base, guest.ranges,
+                                                          options, stats, pass_token,
+                                                          pass_error);
+    nlohmann::json report = PassJson(pass, stats, at_s, since_last_s);
+    LOG_INFO(Core, "Save state pre-fill of {}: {}", store_root.generic_string(), report.dump());
+    {
+        std::scoped_lock lock{mutex};
+        running_pass = false;
+        passes.push_back(std::move(report));
+        if (passes.size() > ReportedPasses) {
+            passes.erase(passes.begin());
+        }
+        ++pass_count;
+        added_bytes += stats.added_bytes;
+        if (stats.whole) {
+            ++whole_passes;
+            last_whole_end = Clock::now();
+        }
+        if (ends == seen_ends) {
+            last_end = Clock::now();
+        }
+        if (!ok) {
+            error = pass_error;
+        } else if (stats.no_disk) {
+            error = "too little free disk space";
+        } else if (stats.whole) {
+            error.clear();
+        }
+    }
+    wake.notify_all();
+    ++pass;
+    if (!ok) {
+        LOG_WARNING(Core, "Save state pre-fill of {} failed: {}", store_root.generic_string(),
+                    pass_error);
     }
 }
 
@@ -239,7 +269,7 @@ nlohmann::json StorePrefill::Report(const char* why, Clock::time_point asked) {
     return report;
 }
 
-nlohmann::json StorePrefill::End(const char* why) {
+nlohmann::json StorePrefill::End(const char* why, bool hold) {
     const auto asked = Clock::now();
     // A second caller waits for the end that the first one runs.
     const std::scoped_lock one_end{ending};
@@ -256,10 +286,25 @@ nlohmann::json StorePrefill::End(const char* why) {
     // As a waiter of the store, End also makes a cleanup of this process give the lock up. The
     // pass ends at its next block, after the commit of its round.
     const Common::SaveState::StoreWaiter waiter{store_root};
+    // A pass can outlast the interval. A new pass would wait for this StoreWaiter
+    // while End still waits for the worker.
+    const bool was_held = std::exchange(held, true);
     pass_stop.request_stop();
     wake.notify_all();
     wake.wait(lock, [&] { return !running_pass; });
-    return Report(why, asked);
+    held = was_held;
+    wake.notify_all();
+    auto report = Report(why, asked);
+    held |= hold;
+    return report;
+}
+
+void StorePrefill::Resume() {
+    {
+        std::scoped_lock lock{mutex};
+        held = false;
+    }
+    wake.notify_all();
 }
 
 void StorePrefill::Drop() {

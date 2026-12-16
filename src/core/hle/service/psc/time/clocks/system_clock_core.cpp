@@ -74,4 +74,20 @@ void SystemClockCore::LinkOperationEvent(OperationEvent& operation_event) {
     }
 }
 
+void SystemClockCore::RestoreOperationEvent(OperationEvent& operation_event) {
+    if (m_context_writer) {
+        m_context_writer->Link(operation_event);
+    } else {
+        m_restored_events.push_back(operation_event);
+    }
+}
+
+void SystemClockCore::UnlinkOperationEvent(OperationEvent& operation_event) {
+    if (m_context_writer) {
+        m_context_writer->Unlink(operation_event);
+    } else if (operation_event.IsLinked()) {
+        m_restored_events.erase(m_restored_events.iterator_to(operation_event));
+    }
+}
+
 } // namespace Service::PSC::Time

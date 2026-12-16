@@ -157,6 +157,7 @@ public:
     std::optional<FreeInfo> FreeHandle(Handle::Id handle, bool internal_session);
 
     void UnmapAllHandles(NvCore::SessionId session_id);
+    void CapturePins(Core::SaveState::HostCapture& capture);
 
 private:
     std::list<std::shared_ptr<Handle>> unmap_queue{};

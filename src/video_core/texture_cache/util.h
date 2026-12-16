@@ -14,6 +14,7 @@
 #include "common/common_types.h"
 #include "common/scratch_buffer.h"
 
+#include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/surface.h"
 #include "video_core/texture_cache/image_base.h"
 #include "video_core/texture_cache/types.h"
@@ -191,9 +192,19 @@ void MarkSubresourcesWrittenWhole(const ImageBase& dst, const ImageBase& src,
 [[nodiscard]] boost::container::small_vector<SwizzleParameters, 16> FullUploadSwizzles(
     const ImageInfo& info);
 
+/// One set of mip copies per consecutive run of layers the CPU did not replace.
+[[nodiscard]] boost::container::small_vector<BufferImageCopy, 16> GpuLayerCopies(
+    const ImageBase& image);
+
 void SwizzleImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageInfo& info,
                   std::span<const BufferImageCopy> copies, std::span<const u8> memory,
                   Common::ScratchBuffer<u8>& tmp_buffer);
+
+/// Swizzle into the registered device pages, even when the GPU address has changed.
+std::vector<std::pair<DAddr, DAddr>> SwizzleImageRanges(
+    Tegra::MaxwellDeviceMemoryManager& memory, GPUVAddr gpu_addr, const ImageInfo& info,
+    std::span<const BufferImageCopy> copies, std::span<const u8> data,
+    Common::ScratchBuffer<u8>& tmp_buffer, std::span<const ImageMapView> writable);
 
 [[nodiscard]] bool IsBlockLinearSizeCompatible(const ImageInfo& new_info,
                                                const ImageInfo& overlap_info, u32 new_level,

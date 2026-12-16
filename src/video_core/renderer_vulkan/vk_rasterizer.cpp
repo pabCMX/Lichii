@@ -22,6 +22,7 @@
 #include <fstream>
 #include <mutex>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <fmt/format.h>
@@ -924,6 +925,7 @@ RasterizerVulkan::~RasterizerVulkan() {
     VideoCommon::GpuSplit::Get().WatchRenderLocks({});
     VideoCommon::GpuSplit::Get().SetIdleHook(nullptr, nullptr);
     VideoCommon::GpuSplit::Get().SetRenderFlushHook(nullptr, nullptr);
+    VideoCommon::GpuSplit::Get().SetLendHooks(nullptr, nullptr, nullptr);
     // The channels are gone by now, and submitting invalidates the state tracker's flags.
     state_tracker.ClearChannel();
     scheduler.WaitWorker();
@@ -5637,21 +5639,49 @@ void RasterizerVulkan::FlushAndInvalidateRegion(DAddr addr, u64 size,
 
 bool RasterizerVulkan::WaitFenceWork(std::chrono::milliseconds limit) {
     RENDER_LEND_RESULT(WaitFenceWork(limit))
-    if (!fence_manager.WaitFenceWork(limit)) {
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + limit;
+    try {
+        gpu.InvalidateGPUCache();
+        std::scoped_lock lock{texture_cache.mutex};
+        if (!texture_cache.CanDrainImageFences()) {
+            return false;
+        }
+    } catch (...) {
         return false;
     }
-    // A read download is no fence work: it waits for the host GPU and lands at a later frame.
-    scheduler.Finish();
+    const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now());
+    if (remaining.count() <= 0 || !fence_manager.WaitFenceWork(remaining) ||
+        Clock::now() >= deadline) {
+        return false;
+    }
+    // The forced fence has submitted the pending downloads and retired their callbacks.
+    {
+        std::scoped_lock lock{texture_cache.mutex};
+        if (!texture_cache.ImageFencesDrained()) {
+            return false;
+        }
+    }
+    // The scheduler owns this submission even if the stop times out. Leave its read
+    // downloads pending until the GPU completes it.
+    const u64 tick = scheduler.Flush();
+    while (!IsGpuTickDone(tick)) {
+        if (Clock::now() >= deadline) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds{50});
+    }
+    if (Clock::now() >= deadline) {
+        return false;
+    }
     std::scoped_lock lock{buffer_cache.mutex};
     return buffer_cache.LandReadDownloads();
 }
 
 VideoCore::ListPlaceholders RasterizerVulkan::DropGuestBuffers(bool write_back) {
     RENDER_LEND_RESULT(DropGuestBuffers(write_back))
-    // A load has already drained the fence writes before taking its map snapshot.
-    if (write_back) {
-        fence_manager.WaitPendingFences(true);
-    } else {
+    // Both save and load drain fence writes before dropping buffers.
+    if (!write_back) {
         pipeline_cache.DropGuestShaders();
     }
     VideoCore::ListPlaceholders placeholders;
@@ -5667,6 +5697,30 @@ VideoCore::ListPlaceholders RasterizerVulkan::DropGuestBuffers(bool write_back) 
 VideoCore::SamplesCounterState RasterizerVulkan::SamplesCounter() {
     RENDER_LEND_RESULT(SamplesCounter())
     return query_cache_runtime.SamplesCounter();
+}
+
+std::optional<u64> RasterizerVulkan::SaveSamplesCounter() {
+    RENDER_LEND_RESULT(SaveSamplesCounter())
+    return query_cache_runtime.SaveSamplesCounter();
+}
+
+void RasterizerVulkan::RestoreSamplesCounter(std::optional<u64> count) {
+    RENDER_LEND(RestoreSamplesCounter(count))
+    query_cache_runtime.RestoreSamplesCounter(count);
+}
+
+void RasterizerVulkan::BeginStateBoundary() {
+    texture_cache.BeginStateBoundary();
+}
+
+void RasterizerVulkan::EndStateBoundary() {
+    texture_cache.EndStateBoundary();
+}
+
+bool RasterizerVulkan::CanAdvanceState(bool tick) {
+    gpu.InvalidateGPUCache();
+    std::scoped_lock lock{texture_cache.mutex};
+    return tick ? texture_cache.CanTickForState() : texture_cache.CanDrainImageFences();
 }
 
 VideoCore::GuestImageStats RasterizerVulkan::FlushGuestImages() {
@@ -7182,7 +7236,8 @@ bool AccelerateDMA::DmaBufferImageCopy(const Tegra::DMA::ImageCopy& copy_info,
             return false;
         }
         texture_cache.DownloadImageIntoBuffer(image, buffer->Handle(), offset, copy_span,
-                                              buffer_operand.address, buffer_size);
+                                              buffer_operand.address, buffer_size,
+                                              buffer->CpuAddr() + offset);
     }
     return true;
 }

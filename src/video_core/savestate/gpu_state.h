@@ -4,6 +4,7 @@
 #pragma once
 
 #include <chrono>
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -39,6 +40,9 @@ struct ChannelState;
 /// no channel that waits on a semaphore.
 namespace VideoCore::SaveState {
 
+/// Run on GPUBack and return any exception, including one from a lent render call, to GPUFront.
+void RunOnGpuBack(const std::function<void()>& step);
+
 /// Initialized channels with an address space and engine state.
 [[nodiscard]] std::vector<std::shared_ptr<Tegra::Control::ChannelState>> LiveChannels(
     Tegra::GPU& gpu);
@@ -57,10 +61,14 @@ struct MapTables {
     struct Space {
         u32 id{};
         std::vector<Common::SaveState::MapRun> maps;
+        std::vector<Common::SaveState::MapRun> big;
+        // Kind intervals can end inside a big translation after a partial unmap.
+        std::vector<std::pair<u64, u32>> kinds;
     };
     std::vector<Space> spaces;
 };
-[[nodiscard]] MapTables CurrentMaps(Core::System& system);
+[[nodiscard]] MapTables CurrentMaps(Core::System& system,
+                                    std::span<Tegra::MemoryManager* const> open_spaces = {});
 
 /// What a load does to the map tables of the GPU side to make them those of a save.
 struct MapRestore {
@@ -68,6 +76,8 @@ struct MapRestore {
     struct Space {
         u32 id{};
         Common::SaveState::MapChange maps;
+        Tegra::MemoryManager* manager{};
+        std::vector<std::pair<u64, u32>> kinds;
     };
     std::vector<Space> spaces;
     /// Not empty when this build cannot make the tables those of the save.
@@ -79,7 +89,8 @@ struct MapRestore {
 /// order. A device map over such a range is mapped again, because a device map keeps the host
 /// memory that its process addresses showed when it was made.
 [[nodiscard]] MapRestore PlanMapRestore(Core::System& system, const MapTables& saved,
-                                        std::span<const Common::SaveState::MapRun> host_changed);
+                                        std::span<const Common::SaveState::MapRun> host_changed,
+                                        std::span<Tegra::MemoryManager* const> open_spaces = {});
 
 struct RetiredCaches {
     VideoCore::ListPlaceholders placeholders;
@@ -103,8 +114,7 @@ void MapForRestore(Core::System& system, const MapRestore& restore);
 bool WaitFenceWork(Core::System& system, std::chrono::milliseconds limit);
 
 /// The host's side of the samples counter (occlusion queries) now, for the report of a save and
-/// of a load (RasterizerInterface::SamplesCounter). No state holds it: after a load the count
-/// that runs is that of the time before the load.
+/// of a load (RasterizerInterface::SamplesCounter). Save stores the resolved count separately.
 VideoCore::SamplesCounterState SamplesCounter(Core::System& system);
 
 /// The command readers' split register writes at a stop, for the report of a save and of a load.
@@ -147,19 +157,27 @@ void InvalidateRestored(Core::System& system,
 /// (no flush, drain, resume or submit).
 [[nodiscard]] std::vector<Tegra::SuspendedChannelView> SuspendedChannelsNow(Core::System& system);
 
+/// At a command boundary, check idle queues and the image cache on its owner.
+[[nodiscard]] bool ReadyAtBoundary(Core::System& system,
+                                   std::chrono::steady_clock::time_point deadline);
+
 /// Queue func on the GPU thread at the next command boundary after all pending lists.
-/// The stop holds the GPU thread inside func until release.
-void RunAtBoundary(Core::System& system, std::function<void()> func);
+/// The stop holds the GPU thread inside func until release. A failed drain reports its exception.
+[[nodiscard]] bool RunAtBoundary(Core::System& system,
+                                 std::chrono::steady_clock::time_point deadline,
+                                 std::function<void(bool, std::exception_ptr)> func);
 
 /// Writes the GPU state to `file`.
 [[nodiscard]] bool Save(Core::System& system, const std::filesystem::path& file,
                         std::string& error);
 
-/// Why Load of `file` would not fit the GPU now, empty when it fits: the file must be whole (up
-/// to its snapshot end), and the state's channels must be the live channels, each bound to the
-/// same address space. A load asks it before it changes anything. Load checks each record as it
-/// reads it, after the load changed guest memory. On the GPU thread only.
-[[nodiscard]] std::string CheckLoad(Core::System& system, const std::filesystem::path& file);
+struct GpuSnapshot;
+
+/// Check all records before the load changes guest memory. Keep the checked bytes for Load.
+[[nodiscard]] std::string CheckLoad(Core::System& system, const std::filesystem::path& file,
+                                    std::shared_ptr<GpuSnapshot>* result = nullptr);
+
+[[nodiscard]] bool Load(Core::System& system, GpuSnapshot& snapshot, std::string& error);
 
 /// Puts the GPU state of `file` back. Guest memory must be that of the save already, and the
 /// caches dropped. The channels of the file must exist.

@@ -60,6 +60,8 @@ public:
     Result OnRequest(KernelCore& kernel, KSessionRequest* request);
     /// The request that `thread` waits for in OnRequest, or null. The machine must be stopped.
     KSessionRequest* FindSyncRequest(const KThread* thread);
+    /// After loading a stopped session whose deferred poll has since replied.
+    bool RequeuePollAtStop(KernelCore& kernel, u64 thread_id);
     Result SendReply(KernelCore& kernel, uintptr_t server_message, uintptr_t server_buffer_size,
                      KPhysicalAddress server_message_paddr, bool is_hle = false, bool session_closed = false);
     Result ReceiveRequest(KernelCore& kernel, uintptr_t server_message, uintptr_t server_buffer_size,

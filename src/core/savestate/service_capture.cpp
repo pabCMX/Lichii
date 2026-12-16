@@ -6,16 +6,22 @@
 // headers of their classes.
 
 #include <algorithm>
+#include <array>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+#include <fmt/format.h>
+
 #include "common/logging.h"
 #include "core/core.h"
+#include "core/hle/kernel/k_server_session.h"
+#include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/service/audio/hardware_opus_decoder.h"
 #include "core/hle/service/audio/hardware_opus_decoder_manager.h"
@@ -208,19 +214,141 @@ void RebuildOpusDecoders(const SessionsByPlace& sessions,
     }
 }
 
+void CaptureSessionModes(const SessionsByPlace& sessions, HostCapture& capture) {
+    std::map<Service::SessionRequestManager*, u64> first;
+    for (const auto& [place, manager] : sessions) {
+        const auto [it, unique] = first.emplace(manager, place);
+        const char* name = manager->HasSessionHandler() ? manager->SessionHandler().GetHandlerName()
+                                                        : nullptr;
+        const auto identity =
+            fmt::format("session {} of {} ({})", place, it->second, name ? name : "");
+        // A clone names its first session. The entry name checks that both boots share it.
+        if (!unique) {
+            capture.State([] { return u8{}; }, [](u8) {}, identity);
+            continue;
+        }
+        auto state = manager->CopyHostState();
+        // By slot: open, and the handler name. A closed slot and an Opus decoder, which a
+        // load makes again, are not open.
+        using Child = std::pair<u8, std::vector<u8>>;
+        const bool opus = name && std::string_view{name} == "hwopus";
+        std::vector<Child> slots(state.domain_handlers.size());
+        for (size_t slot = 0; slot < state.domain_handlers.size(); ++slot) {
+            auto* child = state.domain_handlers[slot].get();
+            if (!child || (opus && HandlerNamed(*child, "IHardwareOpusDecoder"))) {
+                continue;
+            }
+            slots[slot].first = 1;
+            if (const char* text = slot != 0 ? child->GetHandlerName() : nullptr) {
+                slots[slot].second.assign(text, text + std::string_view{text}.size());
+            }
+        }
+        using Mode = std::pair<std::array<u8, 2>, std::vector<Child>>;
+        capture.PreparedState(
+            [&] { return Mode{{state.convert_to_domain, state.is_initialized_for_sm}, slots}; },
+            [&](const Mode& saved) -> std::function<void()> {
+                const auto& [flags, wanted] = saved;
+                // The game of the file holds the IDs of the file's open children. Each needs
+                // this machine's child of the same kind at its slot.
+                for (size_t i = 1; i < wanted.size(); ++i) {
+                    if (wanted[i].first && (i >= slots.size() || slots[i] != wanted[i])) {
+                        return {};
+                    }
+                }
+                // AppendDomainHandler allocates the next ID after the last slot, even if
+                // that slot was closed. A child that only this machine has stays open: the
+                // game of the file holds no ID for it. A session that is no domain in the
+                // file has no children.
+                size_t length = wanted.size();
+                for (size_t i = length; length != 0 && i < slots.size(); ++i) {
+                    if (slots[i].first) {
+                        length = i + 1;
+                    }
+                }
+                state.domain_handlers.resize(length);
+                return [manager, flags, root = !wanted.empty() && wanted.front().first != 0,
+                        ready = std::move(state.domain_handlers)]() mutable {
+                    manager->RestoreSessionFlags(flags[0], flags[1], root, std::move(ready));
+                };
+            },
+            identity);
+    }
+}
+
+void RestoreOpusRoot(Service::SessionRequestManager& manager,
+                     const Service::Audio::IHardwareOpusDecoder::Setup& setup,
+                     const MakeOpusDecoder& make) {
+    const bool root_open = manager.IsDomain() && manager.DomainHandlerCount() != 0 &&
+                           !manager.DomainHandler(0).expired();
+    if (root_open) {
+        manager.CloseDomainHandler(0);
+    }
+    // Release this decoder first. The hardware can already have all 24 decoders in use.
+    manager.SetSessionHandler(nullptr);
+    auto decoder = make(manager, setup);
+    if (!decoder) {
+        throw std::runtime_error{"the saved Opus session decoder cannot be restored"};
+    }
+    if (root_open) {
+        manager.SetDomainHandler(0, decoder);
+    }
+    manager.SetSessionHandler(std::move(decoder));
+}
+
+void CaptureIdlePolls(HostCapture& capture, const IdlePolls& live, const PollRestorers& sessions) {
+    capture.PreparedState([&] { return live; }, [&](IdlePolls saved) -> std::function<void()> {
+        for (const auto& [place, poll] : live) {
+            const auto it = saved.find(place);
+            if (it == saved.end() || it->second != poll) {
+                return {};
+            }
+        }
+        std::vector<std::pair<std::function<void(u64)>, u64>> steps;
+        for (const auto& [place, poll] : saved) {
+            const auto it = sessions.find(place);
+            if (it == sessions.end() || poll.second.empty()) {
+                return {};
+            }
+            steps.emplace_back(it->second, poll.first);
+        }
+        return [steps = std::move(steps)] {
+            for (const auto& [restore, thread] : steps) {
+                restore(thread);
+            }
+        };
+    });
+}
+
+void CaptureDeferredRequest(HostCapture& capture, u64 place, Service::HLERequestContext& context) {
+    // The server keeps the context and its thread reference until it replies. The
+    // restored current request needs that same caller, session and IPC message.
+    const auto words = context.RequestWords();
+    capture.RequireSame("deferred request",
+                        std::pair{std::array{place, context.GetThread().GetThreadId()},
+                                  std::vector<u32>{words.begin(), words.end()}});
+    context.GetManager()->SessionHandler().CaptureDeferred(capture, context);
+}
+
 void CaptureServices(System& system, HostCapture& capture) {
     // The service objects of every session, each one once. The order is the same in two boots
     // that have their sessions at the same places: by the place of the session's kernel object
     // (the slab heaps have one layout in every boot), then the session's own object, then the
     // objects of its domain by slot. A state for a later boot reads the list in that order.
     std::vector<std::pair<u64, std::shared_ptr<Service::SessionRequestManager>>> sessions;
+    std::map<u64, std::shared_ptr<Service::HLERequestContext>> deferred;
     system.Kernel().ForEachServerManager([&](Service::ServerManager& manager) {
         manager.ForEachSession([&](const Service::ServerManager::SessionView& view) {
+            if (view.deferred) {
+                deferred.emplace(reinterpret_cast<u64>(view.server_session), view.context);
+            }
             if (view.manager != nullptr) {
                 sessions.emplace_back(reinterpret_cast<u64>(view.server_session), view.manager);
             }
         });
     });
+    if (!system.IsPoweredOn() && sessions.empty()) {
+        return;
+    }
     std::ranges::stable_sort(sessions, {}, [](const auto& session) { return session.first; });
     std::set<Service::SessionRequestHandler*> seen;
     const auto give = [&](Service::SessionRequestHandler* handler) {
@@ -236,21 +364,26 @@ void CaptureServices(System& system, HostCapture& capture) {
             give(handler.get());
         }
     }
-    // The device address allocator, and the blocks of the sparse regions that were written.
-    system.Host1x().MemoryManager().CaptureHostState(capture);
-    {
-        std::scoped_lock lk{Tegra::g_nx2_sparse_state_mutex};
-        capture.Copy(Tegra::g_nx2_sparse_state);
+    // A kernel can run service sessions without a GPU or a service manager.
+    if (system.IsPoweredOn()) {
+        // The device address allocator, and the blocks of the sparse regions that were written.
+        system.Host1x().MemoryManager().CaptureHostState(capture);
+        {
+            std::scoped_lock lk{Tegra::g_nx2_sparse_state_mutex};
+            capture.Copy(Tegra::g_nx2_sparse_state);
+        }
+        capture.Atomic(Tegra::g_nx2_sparse_low);
+        capture.Atomic(Tegra::g_nx2_sparse_high);
     }
-    capture.Atomic(Tegra::g_nx2_sparse_low);
-    capture.Atomic(Tegra::g_nx2_sparse_high);
     // The socket descriptors, which bsd:s, bsd:u and bsd:a share.
     Service::Sockets::BSD_USA::CaptureDescriptors(capture);
-    if (const auto nvdrv =
-            system.ServiceManager().GetService<Service::Nvidia::NVDRV>("nvdrv", false)) {
-        // The syncpoint counters, the heap mappers, the open devices and the registry of GPU
-        // memory.
-        nvdrv->GetModule()->CaptureHostState(capture);
+    if (system.IsPoweredOn()) {
+        if (const auto nvdrv =
+                system.ServiceManager().GetService<Service::Nvidia::NVDRV>("nvdrv", false)) {
+            // The syncpoint counters, the heap mappers, the open devices and the registry of GPU
+            // memory.
+            nvdrv->GetModule()->CaptureHostState(capture);
+        }
     }
     // The Opus decoders that the game holds open, made again at a load from a file
     // (RebuildOpusDecoders). A session's place is its offset in the KSession slab heap, which has
@@ -265,6 +398,60 @@ void CaptureServices(System& system, HostCapture& capture) {
     SessionsByPlace by_place;
     for (const auto& [place, manager] : sessions) {
         by_place.emplace_back(place >= session_slab ? place - session_slab : place, manager.get());
+    }
+    CaptureSessionModes(by_place, capture);
+    IdlePolls polls;
+    PollRestorers restore;
+    for (const auto& [address, manager] : sessions) {
+        if (!manager->HasSessionHandler()) {
+            continue;
+        }
+        auto& handler = manager->SessionHandler();
+        if (!HandlerNamed(handler, "bsd:s") && !HandlerNamed(handler, "bsd:u") &&
+            !HandlerNamed(handler, "bsd:a")) {
+            continue;
+        }
+        const auto place = address - session_slab;
+        auto& bsd = static_cast<Service::Sockets::BSD_USA&>(handler);
+        if (const auto it = deferred.find(address); it != deferred.end()) {
+            auto ctx = it->second;
+            if (auto data = bsd.RestartablePoll(*ctx); !data.empty()) {
+                polls.emplace(place, std::pair{ctx->GetThread().GetThreadId(), std::move(data)});
+                restore.emplace(place, [&bsd, ctx](u64) { bsd.RearmPoll(*ctx); });
+                deferred.erase(it);
+            }
+        } else {
+            auto* session = reinterpret_cast<Kernel::KServerSession*>(address);
+            restore.emplace(place, [&system, session](u64 thread) {
+                if (!session->RequeuePollAtStop(system.Kernel(), thread)) {
+                    throw std::runtime_error("the saved poll has no matching caller");
+                }
+            });
+        }
+    }
+    CaptureIdlePolls(capture, polls, restore);
+    capture.RequireSame("deferred session count", static_cast<u64>(deferred.size()));
+    for (const auto& [place, context] : deferred) {
+        CaptureDeferredRequest(capture, place - session_slab, *context);
+    }
+    std::set<Service::SessionRequestManager*> roots;
+    for (const auto& [place, manager] : by_place) {
+        if (!manager->HasSessionHandler() ||
+            !HandlerNamed(manager->SessionHandler(), "IHardwareOpusDecoder") ||
+            !roots.insert(manager).second) {
+            continue;
+        }
+        using Decoder = Service::Audio::IHardwareOpusDecoder;
+        const auto setup = static_cast<Decoder&>(manager->SessionHandler()).GetSetup();
+        capture.State([&] { return setup; }, [&](const Decoder::Setup& saved_setup) {
+            if (setup != saved_setup) {
+                RestoreOpusRoot(*manager, saved_setup, [&](auto&, const auto& wanted) {
+                    const auto service = system.ServiceManager().GetService<
+                        Service::Audio::IHardwareOpusDecoderManager>("hwopus");
+                    return service ? service->Remake(wanted) : nullptr;
+                });
+            }
+        });
     }
     auto opus_sessions = std::make_shared<std::vector<OpusSessionRecord>>();
     auto saved = std::make_shared<std::vector<OpusDecoderRecord>>();

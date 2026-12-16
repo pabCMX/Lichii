@@ -26,19 +26,24 @@ struct ServiceGate::Relinked {
 
 ServiceGate::~ServiceGate() = default;
 
-void ServiceGate::Start() {
+bool ServiceGate::Start() {
     std::scoped_lock lock{mutex};
     if (started) {
-        return;
+        return true;
     }
     auto& kernel = system.Kernel();
     open_event = Kernel::KEvent::Create(kernel);
+    if (!open_event) {
+        return false;
+    }
     open_event->Initialize(kernel, nullptr);
     Kernel::KEvent::Register(kernel, open_event);
     Service::KernelHelpers::SetDebugEventName(std::addressof(open_event->GetReadableEvent()),
                                               "save state gate");
     open_event->Signal(kernel);
     started = true;
+    closed.store(false, std::memory_order_release);
+    return true;
 }
 
 void ServiceGate::Stop() {
@@ -47,6 +52,19 @@ void ServiceGate::Stop() {
     if (!started) {
         return;
     }
+    Finish(lock);
+}
+
+void ServiceGate::Reset() {
+    std::scoped_lock lock{mutex};
+    // A suspended guest thread can be destroyed without returning through LeaveLoop.
+    loops.clear();
+    held.clear();
+    relinked.reset();
+    closed.store(false, std::memory_order_release);
+}
+
+void ServiceGate::Finish(std::unique_lock<std::mutex>& lock) {
     started = false;
     // A guest-core thread that holds takes the event under this lock and waits on it after
     // (Hold). It leaves the held set under the lock when it finds the gate open. So the event
@@ -211,9 +229,12 @@ size_t ServiceGate::RelinkHeldAfterLoad() {
         }
         auto wait = Kernel::KSynchronizationObject::MakeWait(kernel, thread,
                                                              std::addressof(next->object), 1);
-        thread->SetWaitQueueAfterLoad(wait.queue.get());
         nodes.push_back(wait.nodes.get());
         next->waits.push_back(std::move(wait));
+    }
+    // Every queue and node has an owner before the first thread sees its new queue.
+    for (const auto& wait : next->waits) {
+        wait.nodes[0].thread->SetWaitQueueAfterLoad(wait.queue.get());
     }
     // Only threads that hold here wait on this event.
     next->object->LinkWaiters(nodes);

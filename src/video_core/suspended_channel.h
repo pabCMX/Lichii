@@ -27,8 +27,8 @@ struct SuspendedChannelView {
     /// The channel waits in the fence handshake of a list entry (DmaPusher::signal_sync).
     bool sync_pending{};
     /// A method's data continues after the acquire (a method count left, a parked split method),
-    /// or an engine's inline upload started and has not received all its data: state outside
-    /// what a save state holds.
+    /// or an engine's inline upload started and has not received all its data. Neither wait
+    /// qualifies as a carried acquire.
     bool mid_command{};
     bool upload_in_flight{};
     /// The GPU thread split runs: only then does the front note the releases sent to a word

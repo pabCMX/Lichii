@@ -13,8 +13,11 @@
 
 #include "common/common_types.h"
 #include "common/savestate/plain_pack.h"
+#include "core/hle/kernel/k_readable_event.h"
 #include "core/hle/service/nx2_gsv.h"
+#include "core/hle/service/psc/time/system_clock.h"
 #include "core/savestate/host_capture.h"
+#include "tests/audio_core/sysmix_test_context.h"
 #include "tests/core/savestate_packed_entries.h"
 
 namespace {
@@ -168,4 +171,47 @@ TEST_CASE("A capture restores plain state from packed bytes", "[savestate]") {
     }
     CHECK_FALSE(keep.ok);
     CHECK(ranges == std::vector<u32>{8});
+}
+
+TEST_CASE("A restored clock signals only subscribed operation events", "[core][savestate]") {
+    using namespace Service::PSC::Time;
+    SysmixTests::Context context;
+    auto& kernel = context.system.Kernel();
+    StandardSteadyClockCore steady{context.system};
+    SystemClockCore core{steady};
+    EphemeralNetworkSystemClockContextWriter writer{context.system};
+    SystemClock clock{context.system, core, false, false};
+    Test::PackedEntries before, after;
+    HostCapture unsubscribed{before};
+    HostCapture subscribed{after};
+    clock.CaptureHostState(unsubscribed);
+    Kernel::KReadableEvent* event{};
+    REQUIRE(clock.GetOperationEventReadableHandle(&event).IsSuccess());
+    clock.CaptureHostState(subscribed);
+    before.loading = after.loading = true;
+    SECTION("The writer exists at load") {
+        core.SetContextWriter(writer);
+        clock.CaptureHostState(subscribed);
+    }
+    SECTION("The writer is installed after load") {
+        clock.CaptureHostState(subscribed);
+        core.SetContextWriter(writer);
+    }
+    writer.SignalAllNodes(kernel);
+    REQUIRE(event->IsSignaled(kernel));
+    REQUIRE(event->Reset(kernel).IsSuccess());
+    after.next = 0;
+    clock.CaptureHostState(unsubscribed);
+    writer.SignalAllNodes(kernel);
+    CHECK_FALSE(event->IsSignaled(kernel));
+    clock.CaptureHostState(subscribed);
+    after.next = 0;
+    clock.CaptureHostState(subscribed);
+    writer.SignalAllNodes(kernel);
+    CHECK(event->IsSignaled(kernel));
+    REQUIRE(event->Reset(kernel).IsSuccess());
+    before.next = 0;
+    clock.CaptureHostState(unsubscribed);
+    writer.SignalAllNodes(kernel);
+    CHECK_FALSE(event->IsSignaled(kernel));
 }

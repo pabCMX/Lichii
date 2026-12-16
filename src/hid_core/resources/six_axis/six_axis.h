@@ -20,6 +20,8 @@ public:
     explicit SixAxis(Core::HID::HIDCore& hid_core_, std::shared_ptr<NPad> npad_);
     ~SixAxis() override;
 
+    void CaptureHostState(Core::SaveState::HostCapture& capture);
+
     // Called when the controller is initialized
     void OnInit() override;
 

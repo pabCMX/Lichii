@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <functional>
@@ -15,6 +16,10 @@
 
 #include "common/common_types.h"
 #include "common/savestate/plain_pack.h"
+
+namespace Kernel {
+class KEvent;
+}
 
 namespace Core::Timing {
 struct EventType;
@@ -40,6 +45,8 @@ struct PointerList {
     /// An array or a list of an owner (PointerState): each place has its own meaning, and
     /// `set` takes as many words as `get` gave.
     bool by_place{};
+    /// The stable slots of the service that closes these events on shutdown.
+    std::span<Kernel::KEvent*> owned_events{};
 };
 
 /// A plain value encoded as bytes (common/savestate/plain_pack.h). `set` returns true if the
@@ -50,6 +57,8 @@ struct PackedValue {
     /// Would `set` take these bytes? It changes nothing. A reader asks it for every entry
     /// before it changes the machine.
     std::function<bool(std::span<const u8>)> fits;
+    /// Acquire host resources at the load check. The returned step installs them at this entry.
+    std::function<std::function<void()>(std::span<const u8>)> prepare{};
 };
 
 /// Takes the entries of a capture in the order of the calls.
@@ -118,7 +127,9 @@ inline constexpr bool IsPointerArray<std::array<T*, N>> = true;
 
 class HostCapture {
 public:
-    explicit HostCapture(CaptureVisitor& visitor_) : visitor{visitor_} {}
+    using Undo = std::vector<std::function<void()>>;
+    explicit HostCapture(CaptureVisitor& visitor_, Undo* undo_ = nullptr)
+        : visitor{visitor_}, undo{undo_} {}
     HostCapture(const HostCapture&) = delete;
     HostCapture& operator=(const HostCapture&) = delete;
 
@@ -200,6 +211,33 @@ public:
         (Visit(values), ...);
     }
 
+    template <size_t N>
+    void OwnedEvents(std::array<Kernel::KEvent*, N>& events) {
+        Visit(events, events);
+    }
+
+    /// A condition that must hold on both the saving and the loading machine.
+    void Require(std::string_view name, bool available) {
+        const auto fits = [available](std::span<const u8> bytes) {
+            return available && bytes.empty();
+        };
+        visitor.Named(name);
+        visitor.Packed({.get = [] { return std::vector<u8>{}; }, .set = fits, .fits = fits});
+    }
+
+    /// A host resource that must already match at the load check. Its owner supplies
+    /// a stable identity made of plain values, with no process addresses or padding.
+    template <Common::SaveState::Packable T>
+    void RequireSame(std::string_view name, const T& identity) {
+        Common::SaveState::Packer out;
+        Pack(out, identity);
+        const auto same = [&](std::span<const u8> bytes) {
+            return std::ranges::equal(bytes, out.bytes);
+        };
+        visitor.Named(name);
+        visitor.Packed({.get = [&] { return out.bytes; }, .set = same, .fits = same});
+    }
+
     /// An atomic value.
     template <typename T>
     void Atomic(std::atomic<T>& value) {
@@ -214,9 +252,9 @@ public:
     /// Both callbacks take the owner's lock. The caller must leave it unlocked.
     template <typename Get, typename Set>
         requires Common::SaveState::Packable<std::remove_cvref_t<std::invoke_result_t<Get&>>>
-    void State(Get get, Set set) {
+    void State(Get get, Set set, std::string_view name = {}) {
         using T = std::remove_cvref_t<std::invoke_result_t<Get&>>;
-        visitor.Named(Detail::TypeName<T>());
+        visitor.Named(name.empty() ? Detail::TypeName<T>() : name);
         visitor.Packed({.get =
                             [&get] {
                                 Common::SaveState::Packer out;
@@ -235,6 +273,36 @@ public:
                                 return true;
                             },
                         .fits = Fits<T>});
+    }
+
+    /// State whose host resources must be ready before the machine changes. The returned
+    /// step must own everything it needs after this visit.
+    template <typename Get, typename Prepare>
+    void PreparedState(Get get, Prepare prepare, std::string_view name = {}) {
+        using T = std::remove_cvref_t<std::invoke_result_t<Get&>>;
+        const auto read = [&](std::span<const u8> bytes) -> std::function<void()> {
+            Common::SaveState::Unpacker in{bytes};
+            T value{};
+            if (!Unpack(in, value) || !in.Done()) {
+                return {};
+            }
+            return prepare(std::move(value));
+        };
+        visitor.Named(name.empty() ? Detail::TypeName<T>() : name);
+        visitor.Packed({.get = [&] {
+                            Common::SaveState::Packer out;
+                            Pack(out, get());
+                            return std::move(out.bytes);
+                        },
+                        .set = [&](std::span<const u8> bytes) {
+                            if (auto apply = read(bytes)) {
+                                apply();
+                                return true;
+                            }
+                            return false;
+                        },
+                        .fits = Fits<T>,
+                        .prepare = read});
     }
 
     /// Pointers that their owner reads and sets as one list, place by place, as State does for
@@ -283,9 +351,14 @@ private:
     }
 
     template <typename T>
-    void Visit(T& value) {
+    void Visit(T& value, std::span<Kernel::KEvent*> owned_events = {}) {
         visitor.Named(Detail::TypeName<T>());
         if constexpr (Detail::PointerContainer<T>) {
+            if (undo) {
+                // Keep the old registry until all kernel roots and host stacks are ready.
+                auto previous = std::make_shared<T>(value);
+                undo->emplace_back([&value, previous] { value = std::move(*previous); });
+            }
             using Element = typename T::value_type;
             visitor.Pointers({.get =
                                   [&value] {
@@ -322,7 +395,8 @@ private:
                                           value[index] = reinterpret_cast<Element>(words[index]);
                                       }
                                   },
-                              .by_place = true});
+                              .by_place = true,
+                              .owned_events = owned_events});
         } else if constexpr (Common::SaveState::Packable<T>) {
             visitor.Packed({.get =
                                 [&value] {
@@ -347,6 +421,7 @@ private:
     }
 
     CaptureVisitor& visitor;
+    Undo* undo;
 };
 
 } // namespace Core::SaveState

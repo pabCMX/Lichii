@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <string>
 #include <thread>
 #include <vector>
@@ -12,10 +13,15 @@
 #include "common/scope_exit.h"
 #include "core/core.h"
 #include "core/core_timing.h"
+#include "core/hle/kernel/k_event.h"
+#include "core/hle/kernel/k_process.h"
+#include "core/hle/kernel/k_scoped_resource_reservation.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/kernel.h"
+#include "core/savestate/file_state.h"
 #include "core/savestate/manager.h"
 #include "core/savestate/service_gate.h"
+#include "core/savestate/stop_point.h"
 #include "tests/core/system_test_context.h"
 
 namespace {
@@ -34,6 +40,13 @@ TEST_CASE("Save state gate holds host service loop threads and lets them go",
     REQUIRE(Kernel::KThread::InitializeDummyThread(system, &bootstrap, nullptr).IsSuccess());
     kernel.SetCurrentEmuThread(&bootstrap);
     kernel.Initialize();
+    SCOPE_EXIT {
+        system.SaveStates().Stop();
+        system.CoreTiming().ClearPendingEvents();
+        kernel.Shutdown();
+        kernel.SetCurrentEmuThread(nullptr);
+        kernel.UnregisterKernelObject(&bootstrap);
+    };
 
     auto& gate = system.SaveStates().Gate();
     std::vector<std::string> missing;
@@ -46,6 +59,7 @@ TEST_CASE("Save state gate holds host service loop threads and lets them go",
     std::atomic<u64> turns{};
     std::atomic<int> wakes{};
     const u64 waker = gate.AddWaker([&] { ++wakes; });
+    SCOPE_EXIT { gate.RemoveWaker(waker); };
     const auto loop = [&] {
         gate.EnterLoop();
         while (!stop) {
@@ -56,8 +70,14 @@ TEST_CASE("Save state gate holds host service loop threads and lets them go",
         gate.LeaveLoop();
     };
     {
-        std::jthread first = kernel.RunOnHostCoreProcess("gate-one", loop);
-        std::jthread second = kernel.RunOnHostCoreProcess("gate-two", loop);
+        std::jthread first;
+        std::jthread second;
+        SCOPE_EXIT {
+            stop = true;
+            gate.Open();
+        };
+        first = kernel.RunOnHostCoreProcess("gate-one", loop);
+        second = kernel.RunOnHostCoreProcess("gate-two", loop);
         const auto deadline = std::chrono::steady_clock::now() + 5s;
         while (gate.LoopThreads() != 2 && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(1ms);
@@ -87,15 +107,9 @@ TEST_CASE("Save state gate holds host service loop threads and lets them go",
         missing.clear();
         REQUIRE(gate.Close(5s, missing));
         system.SaveStates().Stop();
-        stop = true;
+        CHECK_FALSE(gate.IsClosed());
     }
     CHECK(gate.LoopThreads() == 0);
-    gate.RemoveWaker(waker);
-
-    system.CoreTiming().ClearPendingEvents();
-    kernel.Shutdown();
-    kernel.SetCurrentEmuThread(nullptr);
-    kernel.UnregisterKernelObject(&bootstrap);
 }
 
 TEST_CASE("Save state gate names a loop thread that does not arrive", "[core][savestate]") {
@@ -107,14 +121,26 @@ TEST_CASE("Save state gate names a loop thread that does not arrive", "[core][sa
     REQUIRE(Kernel::KThread::InitializeDummyThread(system, &bootstrap, nullptr).IsSuccess());
     kernel.SetCurrentEmuThread(&bootstrap);
     kernel.Initialize();
+    SCOPE_EXIT {
+        system.SaveStates().Stop();
+        system.CoreTiming().ClearPendingEvents();
+        kernel.Shutdown();
+        kernel.SetCurrentEmuThread(nullptr);
+        kernel.UnregisterKernelObject(&bootstrap);
+    };
     system.SaveStates().Start();
     auto& gate = system.SaveStates().Gate();
 
     std::atomic<bool> stop{};
     std::atomic<bool> entered{};
     {
+        std::jthread busy;
+        SCOPE_EXIT {
+            stop = true;
+            gate.Open();
+        };
         // This loop thread is busy and never comes to the gate.
-        std::jthread busy = kernel.RunOnHostCoreProcess("gate-busy", [&] {
+        busy = kernel.RunOnHostCoreProcess("gate-busy", [&] {
             gate.EnterLoop();
             entered = true;
             while (!stop) {
@@ -132,15 +158,7 @@ TEST_CASE("Save state gate names a loop thread that does not arrive", "[core][sa
         CHECK_FALSE(gate.Close(50ms, missing));
         REQUIRE(missing.size() == 1);
         CHECK(missing[0].find("gate-busy") != std::string::npos);
-        gate.Open();
-        stop = true;
     }
-    system.SaveStates().Stop();
-
-    system.CoreTiming().ClearPendingEvents();
-    kernel.Shutdown();
-    kernel.SetCurrentEmuThread(nullptr);
-    kernel.UnregisterKernelObject(&bootstrap);
 }
 
 // A loop thread that found the gate open and runs on is not held. A close that comes at that
@@ -229,11 +247,13 @@ TEST_CASE("Save state gate calls no waker after its owner removed it", "[core][s
     std::atomic<bool> first_runs{};
     std::atomic<bool> owner_is_gone{};
     std::atomic<bool> called_after_removal{};
+    std::atomic<unsigned> second_calls{};
     std::atomic<u64> second{};
     {
         // The owner of the second waker goes away as soon as the first waker runs.
         std::jthread owner{[&] {
-            while (!first_runs) {
+            const auto deadline = std::chrono::steady_clock::now() + 5s;
+            while (!first_runs && std::chrono::steady_clock::now() < deadline) {
                 std::this_thread::yield();
             }
             gate.RemoveWaker(second);
@@ -244,6 +264,7 @@ TEST_CASE("Save state gate calls no waker after its owner removed it", "[core][s
             std::this_thread::sleep_for(50ms);
         });
         second = gate.AddWaker([&] {
+            ++second_calls;
             if (owner_is_gone) {
                 called_after_removal = true;
             }
@@ -253,6 +274,8 @@ TEST_CASE("Save state gate calls no waker after its owner removed it", "[core][s
         gate.Open();
         gate.RemoveWaker(first);
     }
+    CHECK(first_runs);
+    CHECK(second_calls == 1);
     CHECK(owner_is_gone);
     CHECK_FALSE(called_after_removal);
     system.SaveStates().Stop();
@@ -264,3 +287,61 @@ TEST_CASE("Save state gate calls no waker after its owner removed it", "[core][s
 }
 
 } // Anonymous namespace
+
+TEST_CASE("The gate forgets a guest loop that ended with the kernel", "[core][savestate]") {
+    ScopedSystemTestContext environment;
+    Core::System system;
+    system.Initialize();
+    auto& kernel = system.Kernel();
+    Kernel::KThread bootstrap{kernel};
+    REQUIRE(Kernel::KThread::InitializeDummyThread(system, &bootstrap, nullptr).IsSuccess());
+    kernel.SetCurrentEmuThread(&bootstrap);
+    kernel.Initialize();
+    SCOPE_EXIT {
+        system.CoreTiming().ClearPendingEvents();
+        kernel.Shutdown();
+        kernel.SetCurrentEmuThread(nullptr);
+        kernel.UnregisterKernelObject(&bootstrap);
+    };
+    system.SaveStates().Start();
+    auto& gate = system.SaveStates().Gate();
+    // The kernel destroys a suspended guest thread with no LeaveLoop.
+    gate.EnterLoop();
+    REQUIRE(gate.LoopThreads() == 1);
+    system.SaveStates().Stop();
+    system.SaveStates().AfterShutdown();
+    CHECK(gate.LoopThreads() == 0);
+}
+
+TEST_CASE("Save states stay disabled when the event heap is full", "[core][savestate]") {
+    ScopedSystemTestContext environment;
+    Core::System system;
+    system.Initialize();
+    auto& kernel = system.Kernel();
+    Kernel::KThread bootstrap{kernel};
+    REQUIRE(Kernel::KThread::InitializeDummyThread(system, &bootstrap, nullptr).IsSuccess());
+    kernel.SetCurrentEmuThread(&bootstrap);
+    kernel.Initialize();
+    SCOPE_EXIT {
+        system.SaveStates().Stop();
+        system.CoreTiming().ClearPendingEvents();
+        kernel.Shutdown();
+        kernel.SetCurrentEmuThread(nullptr);
+        kernel.UnregisterKernelObject(&bootstrap);
+    };
+    std::vector<Kernel::KEvent*> events;
+    while (auto* event = Kernel::KEvent::Create(kernel)) {
+        event->Initialize(kernel, nullptr);
+        Kernel::KEvent::Register(kernel, event);
+        events.push_back(event);
+    }
+    auto& states = system.SaveStates();
+    states.Start();
+    CHECK_THROWS_AS(states.FileSession(), std::runtime_error);
+    CHECK_FALSE(states.Gate().Start());
+    for (auto* event : events) {
+        event->GetReadableEvent().Close(kernel);
+        event->Close(kernel);
+    }
+    CHECK(states.Gate().Start());
+}

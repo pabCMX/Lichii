@@ -423,13 +423,13 @@ void CommandGenerator::GenerateLightLimiterEffectCommand(const s16 buffer_offset
         const auto& result_state{*reinterpret_cast<LightLimiterInfo::StatisticsInternal*>(
             &effect_context.GetDspSharedResultState(effect_index))};
         command_buffer.GenerateLightLimiterCommand(node_id, buffer_offset, parameter, result_state,
-                                                   state, effect_info.IsEnabled(),
+                                                   state, effect_info,
                                                    effect_info.GetWorkbuffer(-1));
     } else {
         const auto& parameter{
             *reinterpret_cast<LightLimiterInfo::ParameterVersion1*>(effect_info.GetParameter())};
         command_buffer.GenerateLightLimiterCommand(node_id, buffer_offset, parameter, state,
-                                                   effect_info.IsEnabled(),
+                                                   effect_info,
                                                    effect_info.GetWorkbuffer(-1));
     }
 }
@@ -461,38 +461,6 @@ void CommandGenerator::GenerateCompressorCommand(const s16 buffer_offset,
     command_buffer.GenerateCompressorCommand(buffer_offset, effect_info, node_id);
 }
 
-/// Before the command of an effect whose state is new after a save state load: asks the render
-/// thread to set the state up from the effect's parameters, as for a new effect. The request
-/// is written here and not at the load, because an update request of the game can write the
-/// parameters before the effect has its next command. It stays until a command carries it for
-/// an effect that is on: the render thread sets nothing up for an effect that is off.
-static void AskForSetUpOfNewState(EffectInfoBase& effect_info) {
-    if (!IsEffectStateNew(effect_info)) {
-        return;
-    }
-    u8* const parameter = effect_info.GetParameter();
-    constexpr auto request = EffectInfoBase::ParameterState::Initialized;
-    switch (effect_info.GetType()) {
-    case EffectInfoBase::Type::Delay:
-        reinterpret_cast<DelayInfo::ParameterVersion1*>(parameter)->state = request;
-        break;
-    case EffectInfoBase::Type::Reverb:
-        reinterpret_cast<ReverbInfo::ParameterVersion1*>(parameter)->state = request;
-        break;
-    case EffectInfoBase::Type::I3dl2Reverb:
-        reinterpret_cast<I3dl2ReverbInfo::ParameterVersion1*>(parameter)->state = request;
-        break;
-    case EffectInfoBase::Type::LightLimiter:
-        reinterpret_cast<LightLimiterInfo::ParameterVersion1*>(parameter)->state = request;
-        break;
-    default:
-        break;
-    }
-    if (effect_info.IsEnabled()) {
-        ClearEffectStateNew(effect_info);
-    }
-}
-
 void CommandGenerator::GenerateEffectCommand(MixInfo& mix_info) {
     const auto effect_count{effect_context.GetCount()};
     for (u32 i = 0; i < effect_count; i++) {
@@ -509,7 +477,6 @@ void CommandGenerator::GenerateEffectCommand(MixInfo& mix_info) {
         const auto entry_type{mix_info.mix_id == FinalMixId ? PerformanceEntryType::FinalMix
                                                             : PerformanceEntryType::SubMix};
 
-        AskForSetUpOfNewState(effect_info);
         switch (effect_info.GetType()) {
         case EffectInfoBase::Type::Mix: {
             DetailAspect mix_detail_aspect(*this, entry_type, mix_info.node_id,

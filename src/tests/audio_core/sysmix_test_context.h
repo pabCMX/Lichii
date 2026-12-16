@@ -62,6 +62,7 @@ class Sink final : public AudioCore::Sink::Sink {
 public:
     AudioCore::Sink::SinkStream* AcquireSinkStream(Core::System& system, u32 channels,
         const std::string&, AudioCore::Sink::StreamType type) override {
+        system_channels = channels;
         auto stream = std::make_unique<Stream>(system, type, host_channels, ready);
         stream->SetSystemChannels(channels);
         stream->fail_start = fail_start;

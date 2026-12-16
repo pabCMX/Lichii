@@ -25,6 +25,7 @@
 #include "video_core/host1x/host1x.h"
 #include "video_core/invalidation_accumulator.h"
 #include "video_core/gpu_trace/recorder.h"
+#include "video_core/gpu_trace/state.h"
 #include "video_core/memory_manager.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_base.h"
@@ -1571,3 +1572,47 @@ u8* MemoryManager::GetSpan(const GPUVAddr src_addr, const std::size_t size) {
 }
 
 } // namespace Tegra
+
+namespace VideoCommon::GpuTrace {
+
+StateAccess::Kinds StateAccess::PageKinds(const Tegra::MemoryManager& memory) {
+    Kinds kinds;
+    std::scoped_lock lock{memory.guard};
+    memory.kind_map.ForEachRange([&](s64 at, Tegra::PTEKind kind) {
+        if (at >= 0 && static_cast<u64>(at) < memory.address_space_size) {
+            kinds.emplace_back(at, static_cast<u32>(kind));
+        }
+    });
+    return kinds;
+}
+
+void StateAccess::RestoreKinds(Tegra::MemoryManager& memory, const Kinds& kinds) {
+    if (PageKinds(memory) == kinds) {
+        return;
+    }
+    std::scoped_lock lock{memory.guard};
+    memory.kind_map.Unmap(0, memory.address_space_size);
+    for (size_t i = 0; i < kinds.size(); ++i) {
+        const auto end = i + 1 < kinds.size() ? kinds[i + 1].first : memory.address_space_size;
+        memory.kind_map.Map(kinds[i].first, end, static_cast<Tegra::PTEKind>(kinds[i].second));
+    }
+    memory.map_serial.fetch_add(1, std::memory_order_release);
+}
+
+std::optional<MapLog::Entry> StateAccess::PageAt(const Tegra::MemoryManager& memory, u64 address,
+                                                 bool big, u32 kind) {
+    using Type = Tegra::MemoryManager::EntryType;
+    const auto type = memory.GetEntry(address, big);
+    if (type == Type::Free) {
+        return std::nullopt;
+    }
+    const auto size = big ? memory.big_page_size : memory.page_size;
+    const auto begin = address & ~(size - 1);
+    const auto index = memory.PageEntryIndex(begin, big);
+    const bool sparse = type == Type::Reserved;
+    const u64 page = sparse ? 0 : big ? memory.big_page_table_dev[index] : memory.page_table[index];
+    return MapLog::Entry{begin, begin + size, page << memory.cpu_page_bits,
+                         sparse ? static_cast<u32>(Tegra::PTEKind::INVALID) : kind, big, sparse};
+}
+
+} // namespace VideoCommon::GpuTrace

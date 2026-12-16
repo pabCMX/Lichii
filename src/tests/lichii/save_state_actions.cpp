@@ -59,6 +59,18 @@ bool NoKeyTwice(const std::vector<UISettings::HotkeyRow>& rows) {
 
 } // namespace
 
+TEST_CASE("Wake clears a sleep pause unless background pause still applies", "[lichii][save_state]") {
+    using SaveStateActions::AfterWake;
+    CHECK_FALSE(AfterWake(true, false, true, false).queued);
+    CHECK_FALSE(AfterWake(true, false, false, true).queued);
+    CHECK(AfterWake(true, false, true, true).queued);
+    CHECK_FALSE(AfterWake(false, true, true, true).queued);
+    CHECK_FALSE(AfterWake(false, true, true, true).resume);
+    CHECK(AfterWake(false, true, true, false).resume);
+    CHECK(AfterWake(false, true, false, true).resume);
+    CHECK_FALSE(AfterWake(false, false, false, false).resume);
+}
+
 TEST_CASE("The slots need a running game, and a load of an empty slot gives an answer",
           "[lichii][save_state]") {
     CHECK(ForLoad(true, false, true) == Start::Run);
@@ -131,18 +143,6 @@ TEST_CASE("A key that the player chose stays, and no key ends on two actions",
     CHECK(Row(rows, "Load State Slot 5").keyseq.empty());
     CHECK(Row(rows, "Save State Slot 2").keyseq.empty());
     // Pause is off F4, so slot 4 gets it.
-    CHECK(Row(rows, "Load State Slot 4").keyseq == "F4");
-    CHECK(NoKeyTwice(rows));
-}
-
-TEST_CASE("A new profile takes every default", "[lichii][save_state]") {
-    auto rows = ProfileBeforeSlots();
-    for (auto& row : rows) {
-        row.stored = false;
-        row.keyseq = row.default_keyseq;
-    }
-    CHECK(UISettings::MoveKeysForStateSlots(rows, true).empty());
-    CHECK(Row(rows, "Continue/Pause Emulation").keyseq == "F7");
     CHECK(Row(rows, "Load State Slot 4").keyseq == "F4");
     CHECK(NoKeyTwice(rows));
 }

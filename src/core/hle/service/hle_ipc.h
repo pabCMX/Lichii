@@ -92,6 +92,7 @@ public:
     /// service object with host-side state that a load must put back gives that state to the
     /// capture (core/savestate/host_capture.h).
     virtual void CaptureHostState(Core::SaveState::HostCapture&) {}
+    virtual void CaptureDeferred(Core::SaveState::HostCapture&, HLERequestContext&) {}
 
 protected:
     Kernel::KernelCore& kernel;
@@ -223,6 +224,17 @@ public:
         bool is_initialized_for_sm{};
         std::vector<SessionRequestHandlerPtr> domain_handlers;
     };
+    void RestoreSessionFlags(bool pending, bool initialized, bool root_open,
+                             std::vector<SessionRequestHandlerPtr> handlers) {
+        std::scoped_lock lk{domain_mutex};
+        if (!handlers.empty()) {
+            handlers.front() = root_open ? session_handler : nullptr;
+        }
+        domain_handlers.swap(handlers);
+        is_domain = !domain_handlers.empty();
+        convert_to_domain = pending;
+        is_initialized_for_sm = initialized;
+    }
     [[nodiscard]] HostState CopyHostState() const {
         std::scoped_lock lk{domain_mutex};
         return {convert_to_domain, is_domain.load(), is_initialized_for_sm, domain_handlers};
@@ -270,6 +282,9 @@ public:
     [[nodiscard]] Kernel::KServerSession* Session() {
         return server_session;
     }
+
+    /// The incoming message without the rest of the thread's TLS.
+    [[nodiscard]] std::span<const u32> RequestWords() const;
 
     /// Populates this context with data from the requesting process/thread.
     Result PopulateFromIncomingCommandBuffer(u32_le* src_cmdbuf);

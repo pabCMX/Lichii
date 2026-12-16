@@ -24,6 +24,7 @@
 #include <system_error>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #ifdef _WIN32
@@ -39,6 +40,7 @@
 #include <zstd.h>
 
 #include "common/cityhash.h"
+#include "common/container/unordered_map.h"
 #include "common/host_memory.h"
 #include "common/logging.h"
 #include "common/memory_detect.h"
@@ -47,6 +49,7 @@
 #include "common/savestate/progress.h"
 #include "common/savestate/serializer.h"
 #include "common/savestate/store_prefill.h"
+#include "common/scope_exit.h"
 #include "common/thread.h"
 
 namespace Common::SaveState {
@@ -72,7 +75,8 @@ constexpr const char* TableName = "memory.bin";
 constexpr u32 TableMagic = Tag("LXMT");
 constexpr u32 TableVersion = 1;
 constexpr u32 FramesMagic = Tag("LXMF");
-constexpr u32 FramesVersion = 1;
+constexpr u32 FramesVersion = 2;
+constexpr u64 MaxFrameTableBytes = u64{128} << 20;
 constexpr u32 FrameMagic = Tag("LXFR");
 constexpr u32 NoFrame = ~u32{0};
 
@@ -111,7 +115,9 @@ struct Frame {
     u32 size{}; ///< With the header
     u16 pages{};
     FrameKind kind{};
-    bool used{};
+    bool live{};
+    bool damaged{};
+    bool skip_reuse{};
 };
 
 struct FrameHeader {
@@ -216,6 +222,26 @@ struct DecompressFree {
     }
 };
 
+bool DecodeFrame(u32 id, const Frame& frame, const u8* stored, u8* decoded, ZSTD_DCtx* context) {
+    FrameHeader header{};
+    std::memcpy(&header, stored, sizeof(header));
+    if (header.magic != FrameMagic || header.frame != id || header.pages != frame.pages ||
+        header.reserved != 0 || header.kind != static_cast<u8>(frame.kind) ||
+        header.data_size != frame.size - sizeof(header)) {
+        return false;
+    }
+    const u64 raw_size = u64{frame.pages} * PageSize;
+    const u8* data = stored + sizeof(header);
+    if (frame.kind == FrameKind::Raw) {
+        if (header.data_size != raw_size) {
+            return false;
+        }
+        std::memcpy(decoded, data, raw_size);
+        return true;
+    }
+    return ZSTD_decompressDCtx(context, decoded, raw_size, data, header.data_size) == raw_size;
+}
+
 /// Bytes put after each other, for the small files of the store and the slot tables.
 struct ByteWriter {
     std::vector<u8> bytes;
@@ -255,14 +281,15 @@ struct ByteReader {
     }
 };
 
-std::optional<std::vector<u8>> ReadWhole(const std::filesystem::path& path) {
+std::optional<std::vector<u8>> ReadWhole(const std::filesystem::path& path,
+                                         u64 limit = u64{1} << 32) {
     std::ifstream file{path, std::ios::binary};
     if (!file) {
         return std::nullopt;
     }
     file.seekg(0, std::ios::end);
     const std::streamoff size = file.tellg();
-    if (size < 0) {
+    if (size < 0 || static_cast<u64>(size) > limit) {
         return std::nullopt;
     }
     std::vector<u8> bytes(static_cast<size_t>(size));
@@ -330,30 +357,29 @@ bool SyncFolderNames(const std::filesystem::path& folder) {
 #endif
 }
 
-/// Renames `from` to `to`, over a file that `to` names, and makes the rename safe on the disk.
-bool RenameDurably(const std::filesystem::path& from, const std::filesystem::path& to) {
+/// Renamed means the new file is visible but a power loss could bring the old one back.
+enum class Written { No, Renamed, Durable };
+
+/// Once the frame table is in place, its writer must keep the new packs even on a sync error.
+Written RenameDurably(const std::filesystem::path& from, const std::filesystem::path& to) {
 #ifdef _WIN32
     return MoveFileExW(from.c_str(), to.c_str(),
-                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+               ? Written::Durable
+               : Written::No;
 #else
-    std::error_code ec;
-    std::filesystem::rename(from, to, ec);
-    if (ec) {
-        return false;
-    }
     const int fd = open(to.parent_path().c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
-        return false;
+        return Written::No;
     }
-    const bool synced = fsync(fd) == 0;
+    Written result = Written::No;
+    if (std::rename(from.c_str(), to.c_str()) == 0) {
+        result = fsync(fd) == 0 ? Written::Durable : Written::Renamed;
+    }
     close(fd);
-    return synced;
+    return result;
 #endif
 }
-
-/// How far a WriteDurably got. Renamed: the new file is in place, but a crash or a power loss
-/// can bring the old one back.
-enum class Written { No, Renamed, Durable };
 
 /// Replaces the file with `bytes` in one step: the file is the old one or the new one, also
 /// after a crash or a power loss.
@@ -364,7 +390,7 @@ Written WriteDurably(const std::filesystem::path& path, std::span<const u8> byte
         std::ofstream file{temporary, std::ios::binary | std::ios::trunc};
         file.write(reinterpret_cast<const char*>(bytes.data()),
                    static_cast<std::streamsize>(bytes.size()));
-        file.flush();
+        file.close();
         if (!file) {
             return Written::No;
         }
@@ -372,11 +398,7 @@ Written WriteDurably(const std::filesystem::path& path, std::span<const u8> byte
     if (!SyncFile(temporary)) {
         return Written::No;
     }
-    if (RenameDurably(temporary, path)) {
-        return Written::Durable;
-    }
-    std::error_code ec;
-    return std::filesystem::exists(temporary, ec) || ec ? Written::No : Written::Renamed;
+    return RenameDurably(temporary, path);
 }
 
 /// The packed frames of one host thread, before they go to the file. The memory is aligned to
@@ -573,8 +595,8 @@ public:
         Unlock();
     }
 
-    /// Waits for the lock. False when the file cannot be opened or locked.
-    bool Lock(const std::filesystem::path& path) {
+    bool TryLock(const std::filesystem::path& path, bool& busy) {
+        busy = false;
 #ifdef _WIN32
         handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
@@ -583,7 +605,9 @@ public:
             return false;
         }
         OVERLAPPED overlapped{};
-        if (!LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &overlapped)) {
+        if (!LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0,
+                        &overlapped)) {
+            busy = GetLastError() == ERROR_LOCK_VIOLATION;
             CloseHandle(handle);
             handle = INVALID_HANDLE_VALUE;
             return false;
@@ -594,11 +618,8 @@ public:
         if (fd < 0) {
             return false;
         }
-        int locked = -1;
-        do {
-            locked = flock(fd, LOCK_EX);
-        } while (locked != 0 && errno == EINTR);
-        if (locked != 0) {
+        if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            busy = errno == EWOULDBLOCK || errno == EINTR;
             close(fd);
             fd = -1;
             return false;
@@ -685,9 +706,21 @@ public:
         return failed.load(std::memory_order_relaxed);
     }
 
-    /// The worker made its file.
-    [[nodiscard]] bool Made(size_t worker) const {
-        return outs[worker].made;
+    /// The pending image or the frame table now owns these files.
+    void ReleaseFiles() {
+        for (auto& out : outs) {
+            out.made = false;
+        }
+    }
+
+    [[nodiscard]] std::vector<std::filesystem::path> Paths() const {
+        std::vector<std::filesystem::path> paths;
+        for (const auto& out : outs) {
+            if (out.made) {
+                paths.push_back(out.path);
+            }
+        }
+        return paths;
     }
 
     /// The place of each frame of the worker in its file.
@@ -719,6 +752,15 @@ public:
 
 private:
     struct Out {
+        ~Out() {
+            if (made) {
+                file.Close();
+                std::error_code ec;
+                std::filesystem::remove(path, ec);
+            }
+        }
+
+        std::filesystem::path path;
         Chunk chunk;
         DataFile file;
         bool made{};
@@ -733,7 +775,8 @@ private:
         }
         const auto begun = Clock::now();
         if (!out.made && !failed.load()) {
-            out.made = out.file.Open(path_of(worker), true);
+            out.path = path_of(worker);
+            out.made = out.file.Open(out.path, true);
             if (!out.made) {
                 Fail(fmt::format("cannot create {}: {}", path_of(worker).filename().string(),
                                  SystemErrorText(out.file.Error())));
@@ -1050,14 +1093,27 @@ struct Piece {
     u64 first_page{};
 };
 
-std::vector<Piece> PiecesOf(std::span<const MemoryRange> ranges) {
+std::vector<Piece> PiecesOf(std::span<const MemoryRange> ranges, MemoryRange keep = {}) {
     std::vector<Piece> pieces;
     u64 page = 0;
-    for (const MemoryRange& range : ranges) {
-        for (u64 done = 0; done < range.size; done += BlockSize) {
-            const u64 size = (std::min)(BlockSize, range.size - done);
-            pieces.push_back({range.offset + done, size, page});
+    const auto append = [&](u64 offset, u64 end) {
+        while (offset < end) {
+            const u64 size = (std::min)(BlockSize, end - offset);
+            pieces.push_back({offset, size, page});
             page += size / PageSize;
+            offset += size;
+        }
+    };
+    for (const MemoryRange& range : ranges) {
+        const u64 end = range.offset + range.size;
+        const u64 first = (std::max)(range.offset, keep.offset);
+        const u64 last = (std::min)(end, keep.offset + keep.size);
+        if (first < last) {
+            append(range.offset, first);
+            page += (last - first) / PageSize;
+            append(last, end);
+        } else {
+            append(range.offset, end);
         }
     }
     return pieces;
@@ -1094,7 +1150,48 @@ std::string PackName(u32 pack) {
     return fmt::format("pack-{:08}.bin", pack);
 }
 
+struct StoreRegistry {
+    std::mutex mutex;
+    std::map<std::string, std::shared_ptr<MemoryStore>> stores;
+    // A worker cannot join itself. The next worker to finish joins this one outside the lock.
+    std::jthread finished;
+
+    void Clear() {
+        decltype(stores) old;
+        std::jthread previous;
+        std::scoped_lock lock{mutex};
+        old.swap(stores);
+        previous = std::move(finished);
+    }
+
+    ~StoreRegistry() {
+        Clear();
+    }
+};
+
+StoreRegistry& Registry() {
+    static StoreRegistry registry;
+    return registry;
+}
+
 } // Anonymous namespace
+
+bool SyncStatePath(const std::filesystem::path& path) {
+    return SyncFile(path);
+}
+
+void RenameStateFolder(const std::filesystem::path& from, const std::filesystem::path& to,
+                       std::error_code& error) {
+#ifdef _WIN32
+    if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) {
+        error.clear();
+    } else {
+        error = {static_cast<int>(GetLastError()), std::system_category()};
+    }
+#else
+    std::filesystem::rename(from, to, error);
+#endif
+}
 
 /// The store of a folder: its frames in pack files, the table of the frames, and in RAM the
 /// index of its pages. One object for each folder in a process. Its lock (StoreGuard) is held
@@ -1123,10 +1220,12 @@ public:
         }
         std::error_code ec;
         std::filesystem::create_directories(folder, ec);
-        const auto id_bytes = ReadWhole(folder / "store.id");
+        const auto previous_id = id;
+        const auto id_bytes = ReadWhole(folder / "store.id", id.size());
         if (id_bytes && id_bytes->size() == id.size()) {
             std::memcpy(id.data(), id_bytes->data(), id.size());
-        } else if (std::filesystem::exists(folder / "frames.bin", ec)) {
+        } else if (id_bytes || std::filesystem::exists(folder / "store.id", ec) || ec ||
+                   std::filesystem::exists(folder / "frames.bin", ec) || ec) {
             error = fmt::format("the store {} has no id", folder.generic_string());
             return false;
         } else {
@@ -1140,9 +1239,20 @@ public:
             }
         }
         frames.clear();
+        if (id != previous_id) {
+            packs.clear();
+            bad_frames.clear();
+            unavailable.clear();
+        } else {
+            for (auto& [number, pack] : packs) {
+                pack.ResetExtent();
+            }
+        }
         revision = 0;
+        frame_limit = 0;
+        next_pack = 1;
         if (std::filesystem::exists(folder / "frames.bin", ec) || ec) {
-            const auto bytes = ReadWhole(folder / "frames.bin");
+            const auto bytes = ReadWhole(folder / "frames.bin", MaxFrameTableBytes);
             if (!bytes || !DecodeFrames(*bytes)) {
                 frames.clear();
                 error = fmt::format("the frame table of the store {} cannot be read",
@@ -1150,12 +1260,16 @@ public:
                 return false;
             }
         }
+        TrimPacks(true);
+        if (revision == 0) {
+            std::vector<std::filesystem::path> tables;
+            if (!FindTables(tables) || !tables.empty()) {
+                error = "slot tables exist without a frame table";
+                return false;
+            }
+        }
         // A new file gets a number that no file and no frame has. Files that no frame names
         // (of a save that a crash cut) are left to a cleanup, which checks the slot tables.
-        next_pack = 1;
-        for (const Frame& frame : frames) {
-            next_pack = (std::max)(next_pack, frame.pack + 1);
-        }
         for (const auto& entry : std::filesystem::directory_iterator{folder, ec}) {
             const std::string name = entry.path().filename().string();
             unsigned pack = 0;
@@ -1169,6 +1283,20 @@ public:
             error = fmt::format("cannot list the store {}", folder.generic_string());
             return false;
         }
+#ifndef _WIN32
+        // The frontend can create several ancestors before it takes the slot lock.
+        if (revision == 0) {
+            for (auto path = root; !path.empty(); path = path.parent_path()) {
+                if (!SyncFolderNames(path)) {
+                    error = fmt::format("cannot sync {}", path.generic_string());
+                    return false;
+                }
+                if (path == path.root_path()) {
+                    break;
+                }
+            }
+        }
+#endif
         opened = true;
         return true;
     }
@@ -1182,29 +1310,188 @@ public:
         index_ready = false;
     }
 
-    /// Another process changed the store since this one read it: it reads the files again. The
-    /// caller holds the lock.
-    void CheckRevision() {
+    // A replacement can have the same revision. Compare the complete small frame table,
+    // including its header, and the independent store id under the file lock.
+    bool CheckRevision(bool maintenance) {
+        ++lock_number;
         if (!opened) {
-            return;
+            return true;
         }
-        u64 on_disk = 0;
-        std::ifstream file{folder / "frames.bin", std::ios::binary};
-        if (file) {
-            constexpr std::streamoff RevisionAt = 8;
-            file.seekg(RevisionAt);
-            file.read(reinterpret_cast<char*>(&on_disk), sizeof(on_disk));
-            if (!file) {
-                on_disk = ~u64{0};
+        const auto identity = ReadWhole(folder / "store.id", id.size());
+        if (!identity || identity->size() != id.size()) {
+            return false;
+        }
+        const bool replaced = !std::ranges::equal(*identity, id);
+        const auto bytes = ReadWhole(folder / "frames.bin", MaxFrameTableBytes);
+        if (!bytes) {
+            std::error_code ec;
+            if (revision != 0 || std::filesystem::exists(folder / "frames.bin", ec) || ec) {
+                return false;
             }
         }
-        if (on_disk != revision) {
+        const bool changed =
+            bytes && (revision == 0 || Checksum(bytes->data(), bytes->size()) != table_hash);
+        if (replaced || changed) {
             Forget();
+            return !replaced || !maintenance;
         }
+        return true;
+    }
+
+    // A pack is immutable. Check it once under this lock, only if this table uses it.
+    bool CheckPack(u32 number, bool* changed = nullptr, u64 required_end = 0) {
+        auto& pack = packs.at(number);
+        if (pack.checked != lock_number) {
+            pack.checked = lock_number;
+            pack.readable = 0;
+            std::error_code ec;
+            const auto path = PackPath(number);
+            const auto size = std::filesystem::file_size(path, ec);
+            if (!ec) {
+                const auto time = static_cast<s64>(
+                    std::filesystem::last_write_time(path, ec).time_since_epoch().count());
+                if (!ec && std::ifstream{path, std::ios::binary}) {
+                    if (pack.time && time != pack.time) {
+                        pack.verified.emplace();
+                        pack.unchecked = pack.pages;
+                    }
+                    pack.time = time;
+                    pack.readable = size;
+                }
+            }
+            if (pack.readable < pack.end) {
+                if (unavailable.insert(number).second) {
+                    index_ready = false;
+                }
+            } else if (unavailable.erase(number)) {
+                index_ready = false;
+            }
+        }
+        if (changed && pack.verified) {
+            *changed = true;
+        }
+        return pack.readable >= (required_end ? required_end : pack.end);
+    }
+
+    void MarkFailed(u32 number, bool damaged) {
+        auto& frame = frames.at(number);
+        frame.damaged |= damaged;
+        frame.skip_reuse = true;
+        index_ready = false;
+        bad_frames[number] = frame.damaged;
+        auto& pack = packs.at(frame.pack);
+        if (!pack.verified && damaged) {
+            pack.verified.emplace();
+            pack.unchecked = pack.pages;
+        }
+        if (pack.verified) {
+            auto& mask = (*pack.verified)[number];
+            pack.unchecked += std::popcount(std::exchange(mask, u64{0}));
+        }
+    }
+
+    // After a timestamp change, check only the pages this slot uses. Other slots can
+    // reference different pages in the same frame, so remember each checked page.
+    bool VerifyChanges(const Table& table, std::stop_token stop) {
+        std::map<std::pair<u32, u32>, std::vector<size_t>> pending;
+        for (size_t i = 0; i < table.frames.size(); ++i) {
+            if (i % BlockPages == 0 && stop.stop_requested()) {
+                return false;
+            }
+            const u32 number = table.frames[i];
+            const u32 pack = frames.at(number).pack;
+            auto& verified = packs.at(pack).verified;
+            if (verified && !((*verified)[number] & (u64{1} << table.indexes[i]))) {
+                pending[{pack, number}].push_back(i);
+            }
+        }
+        if (pending.empty()) {
+            return true;
+        }
+        std::unique_ptr<ZSTD_DCtx, DecompressFree> context{ZSTD_createDCtx()};
+        if (!context) {
+            return false;
+        }
+        std::vector<u8> stored(BlockSize + sizeof(FrameHeader));
+        std::vector<u8> decoded(BlockSize);
+        u32 current = 0;
+        std::ifstream file;
+        for (const auto& [key, pages] : pending) {
+            if (stop.stop_requested()) {
+                return false;
+            }
+            const u32 number = key.second;
+            Frame& frame = frames.at(number);
+            if (frame.pack != current) {
+                current = frame.pack;
+                file = std::ifstream{PackPath(current), std::ios::binary};
+            }
+            file.seekg(static_cast<std::streamoff>(frame.offset));
+            file.read(reinterpret_cast<char*>(stored.data()), frame.size);
+            if (!file || !DecodeFrame(number, frame, stored.data(), decoded.data(), context.get())) {
+                MarkFailed(number, static_cast<bool>(file));
+                return false;
+            }
+            auto& pack = packs.at(current);
+            auto& verified = pack.verified->at(number);
+            for (const auto i : pages) {
+                const u8 page = table.indexes[i];
+                if (HashPage(decoded.data() + page * PageSize) != table.hashes[i]) {
+                    MarkFailed(number, true);
+                    return false;
+                }
+                const u64 mask = u64{1} << page;
+                if (!(verified & mask)) {
+                    verified |= mask;
+                    --pack.unchecked;
+                }
+            }
+            if (frame.skip_reuse && std::popcount(verified) == frame.pages) {
+                bad_frames.erase(number);
+                frame.damaged = false;
+                frame.skip_reuse = false;
+                index_ready = false;
+            }
+            if (pack.unchecked == 0) {
+                pack.verified.reset();
+            }
+        }
+        return true;
+    }
+
+    bool CheckReferences(const Table& table, std::stop_token stop = {}) {
+        bool changed = false;
+        u32 last = NoFrame;
+        u16 pages = 0;
+        for (size_t i = 0; i < table.frames.size(); ++i) {
+            const u32 frame = table.frames[i];
+            if (last != frame) {
+                const auto it = frames.find(frame);
+                if (it == frames.end()) {
+                    return false;
+                }
+                const auto& info = it->second;
+                if (!CheckPack(info.pack, &changed, info.offset + info.size) ||
+                    (info.damaged && !packs.at(info.pack).verified)) {
+                    return false;
+                }
+                pages = info.pages;
+                last = frame;
+            }
+            if (table.indexes[i] >= pages) {
+                return false;
+            }
+        }
+        return !changed || (VerifyChanges(table, stop) && !stop.stop_requested());
     }
 
     /// The index from the slot tables under the root. The caller holds the lock.
     bool BuildIndex() {
+        // A retry can write fresh pages if a missing pack has not returned.
+        for (auto it = unavailable.begin(); it != unavailable.end();) {
+            const u32 number = *it++;
+            CheckPack(number);
+        }
         if (index_ready) {
             return true;
         }
@@ -1242,19 +1529,28 @@ public:
 
     /// True when the store has the frame and the frame has the page.
     [[nodiscard]] bool Uses(u32 frame, u8 page) const {
-        return frame < frames.size() && frames[frame].used && page < frames[frame].pages;
+        const auto it = frames.find(frame);
+        if (it == frames.end() || it->second.skip_reuse || page >= it->second.pages) {
+            return false;
+        }
+        const auto& info = it->second;
+        return unavailable.empty() || !unavailable.contains(info.pack) ||
+               info.offset + info.size <= packs.at(info.pack).readable;
     }
 
     /// Writes the table of the frames. The caller holds the lock.
-    Written SaveFrames() {
+    Written SaveFrames(const Table* table = nullptr, u32 compacted = 0,
+                       std::stop_token stop = {}) {
         ByteWriter records;
-        u32 used = 0;
-        for (u32 frame = 0; frame < frames.size(); ++frame) {
-            const Frame& info = frames[frame];
-            if (!info.used) {
-                continue;
-            }
-            ++used;
+        records.Put(static_cast<u32>(frames.size()));
+        // A process can keep the old timestamps and frame errors across a cleanup.
+        records.Put(frame_limit);
+        records.Put(next_pack);
+        for (auto& [number, pack] : packs) {
+            pack.ResetExtent();
+        }
+        for (const auto& [frame, info] : frames) {
+            packs[info.pack].Include(frame, info);
             records.Put(frame);
             records.Put(info.pack);
             records.Put(info.offset);
@@ -1263,18 +1559,33 @@ public:
             records.Put(info.kind);
             records.Put(u8{0});
         }
+        TrimPacks();
+        if ((table && !CheckReferences(*table, stop)) || (compacted && !CheckPack(compacted))) {
+            return Written::No;
+        }
+        // A new process must still compare the times we saw when we wrote these packs.
+        // An older store may have packs whose time no process has recorded yet.
+        for (const auto& [number, pack] : packs) {
+            if (pack.time) {
+                records.Put(number);
+                records.Put(*pack.time);
+                records.Put(static_cast<u8>(pack.verified.has_value()));
+            }
+        }
         ByteWriter out;
         out.Put(FramesMagic);
         out.Put(FramesVersion);
         out.Put(revision + 1);
         out.PutBytes(id.data(), id.size());
-        out.Put(static_cast<u32>(frames.size()));
-        out.Put(used);
         out.Put<u64>(Checksum(records.bytes.data(), records.bytes.size()));
         out.PutBytes(records.bytes.data(), records.bytes.size());
+        if (out.bytes.size() > MaxFrameTableBytes) {
+            return Written::No;
+        }
         const Written written = WriteDurably(folder / "frames.bin", out.bytes);
         if (written != Written::No) {
             ++revision;
+            table_hash = Checksum(out.bytes.data(), out.bytes.size());
         }
         return written;
     }
@@ -1340,30 +1651,43 @@ public:
 
     /// Builds the index on the store's host thread, so that the next save finds it in RAM.
     void PrepareLater() {
-        {
-            std::scoped_lock lock{wake_mutex};
-            if (prepare_asked) {
-                return;
-            }
-            prepare_asked = true;
-            prepare_wanted = true;
-            if (!cleaner.joinable()) {
-                cleaner = std::jthread{[this](std::stop_token stop) { CleanerLoop(stop); }};
-            }
-        }
-        wake.notify_all();
+        Schedule(true);
     }
 
-    void CleanUpLater() {
-        {
-            std::scoped_lock lock{wake_mutex};
-            wanted = true;
-            if (!cleaner.joinable()) {
-                cleaner = std::jthread{[this](std::stop_token stop) { CleanerLoop(stop); }};
+    void CleanUpLater() noexcept {
+        Schedule(false);
+    }
+
+    /// With the registry locked. A worker finishes its last job and releases the store.
+    bool ReleaseOnWorker() {
+        std::scoped_lock lock{wake_mutex};
+        if (!cleaner.joinable()) {
+            if (!wanted && !prepare_wanted) {
+                return false;
+            }
+            if (!TryStart(cleaner, [this](std::stop_token stop) { CleanerLoop(stop); })) {
+                return true;
             }
         }
+        retiring = true;
         wake.notify_all();
+        return true;
     }
+
+    bool DeferIfRetiring() {
+        if (!retiring) {
+            return false;
+        }
+        std::scoped_lock lock{wake_mutex};
+        if (!retiring) {
+            return false;
+        }
+        // A reopen schedules both jobs, even if it cancels retirement before we exit.
+        prepare_asked = false;
+        return true;
+    }
+
+    std::atomic<bool> retiring{}; ///< A new user of this root cancels its release.
 
     /// Takes out the frames that no slot table uses, and writes the frames that are still used
     /// in a file that is mostly unused to a new file. False when it did not run to the end, for
@@ -1371,24 +1695,72 @@ public:
     bool CleanUp(std::stop_token stop);
 
     /// Reads the files and builds the index, under the lock.
-    void Prepare();
+    void Prepare(std::stop_token stop);
 
     const std::filesystem::path root;
     const std::filesystem::path folder;
     std::mutex mutex;
     bool opened{};
     StoreId id{};
-    std::vector<Frame> frames; ///< By frame id
+    Common::unordered_map<u32, Frame> frames;
+    u32 frame_limit{}; ///< First unused id above all live frames
     u32 next_pack{1};
     PageIndex index;
     bool index_ready{};
     /// The revision of the frame table that the store has in RAM. Each write of the frame table,
     /// in any process, makes it one more.
     u64 revision{};
+    u64 table_hash{};
+    u64 lock_number{};
+    struct Pack {
+        u64 end{};
+        u64 checked{};
+        u64 readable{};
+        std::optional<s64> time;
+        std::optional<std::unordered_map<u32, u64>> verified;
+        u32 pages{};
+        u32 unchecked{};
+
+        void ResetExtent() {
+            end = 0;
+            pages = 0;
+            unchecked = 0;
+        }
+
+        void Include(u32 number, const Frame& frame) {
+            end = (std::max)(end, frame.offset + frame.size);
+            pages += frame.pages;
+            if (verified) {
+                unchecked += frame.pages - std::popcount((*verified)[number]);
+            }
+        }
+    };
+    std::unordered_map<u32, Pack> packs;
+    std::unordered_set<u32> unavailable;
+    std::unordered_map<u32, bool> bad_frames; ///< True for corruption, false for a read error
     /// Saves and restores of this process that wait for the lock: a cleanup gives it to them.
     std::atomic<int> waiting{};
 
 private:
+    void TrimPacks(bool opening = false) {
+        for (auto it = packs.begin(); it != packs.end();) {
+            if (it->second.end == 0) {
+                unavailable.erase(it->first);
+                it = packs.erase(it);
+                continue;
+            }
+            auto& pack = it->second;
+            if (opening && !pack.time) {
+                // Older stores carry no timestamp. Check each page before its first reuse.
+                pack.verified.emplace();
+                pack.unchecked = pack.pages;
+            } else if (pack.unchecked == 0) {
+                pack.verified.reset();
+            }
+            ++it;
+        }
+    }
+
     bool DecodeFrames(std::span<const u8> bytes) {
         ByteReader in{bytes};
         const u32 magic = in.Get<u32>();
@@ -1396,16 +1768,26 @@ private:
         const u64 file_revision = in.Get<u64>();
         StoreId file_id{};
         in.GetBytes(file_id.data(), file_id.size());
-        const u32 count = in.Get<u32>();
-        const u32 used = in.Get<u32>();
+        // Slots require the same build, but new saves share the store of earlier builds.
+        const bool legacy = version == 1;
+        const u32 old_limit = legacy ? in.Get<u32>() : 0;
+        const u32 old_used = legacy ? in.Get<u32>() : 0;
         const u64 checksum = in.Get<u64>();
+        const auto records = bytes.subspan(in.at);
+        const u32 used = legacy ? old_used : in.Get<u32>();
+        const u32 limit = legacy ? old_limit : in.Get<u32>();
+        const u32 pack_limit = legacy ? ~u32{0} : in.Get<u32>();
         constexpr size_t RecordSize = 24;
-        if (!in.ok || magic != FramesMagic || version != FramesVersion || file_id != id ||
-            used > count || in.Left() != size_t{used} * RecordSize ||
-            Checksum(bytes.data() + in.at, in.Left()) != checksum) {
+        constexpr size_t StampSize = sizeof(u32) + sizeof(s64) + sizeof(u8);
+        const u64 frame_bytes = u64{used} * RecordSize;
+        if (!in.ok || magic != FramesMagic || (!legacy && version != FramesVersion) ||
+            file_id != id || file_revision == 0 || used > limit || pack_limit == 0 ||
+            in.Left() < frame_bytes || (in.Left() - frame_bytes) % StampSize != 0 ||
+            (in.Left() - frame_bytes) / StampSize > (legacy ? 0 : used) ||
+            Checksum(records.data(), records.size()) != checksum) {
             return false;
         }
-        frames.assign(count, Frame{});
+        frames.reserve(used);
         for (u32 i = 0; i < used; ++i) {
             const u32 frame = in.Get<u32>();
             Frame info;
@@ -1414,16 +1796,74 @@ private:
             info.size = in.Get<u32>();
             info.pages = in.Get<u16>();
             info.kind = static_cast<FrameKind>(in.Get<u8>());
-            static_cast<void>(in.Get<u8>());
-            info.used = true;
-            if (frame >= count || info.pages == 0 || info.pages > BlockPages ||
-                info.size < sizeof(FrameHeader)) {
+            const u8 reserved = in.Get<u8>();
+            const u64 raw = u64{info.pages} * PageSize;
+            if (frame >= limit || reserved != 0 || info.pack == 0 || info.pack >= pack_limit ||
+                info.pages == 0 || info.pages > BlockPages || info.size <= sizeof(FrameHeader) ||
+                info.size > sizeof(FrameHeader) + raw || info.offset > ~u64{0} - info.size ||
+                (info.kind == FrameKind::Raw ? info.size != sizeof(FrameHeader) + raw
+                                             : info.kind != FrameKind::Zstd)) {
                 return false;
             }
-            frames[frame] = info;
+            packs[info.pack].Include(frame, info);
+            if (!frames.emplace(frame, info).second) {
+                return false;
+            }
+            frame_limit = (std::max)(frame_limit, frame + 1);
+            next_pack = (std::max)(next_pack, info.pack + 1);
         }
+        while (in.Left() != 0) {
+            const auto it = packs.find(in.Get<u32>());
+            const s64 time = in.Get<s64>();
+            const u8 pending = in.Get<u8>();
+            if (it == packs.end() || it->second.end == 0 || pending > 1) {
+                return false;
+            }
+            auto& pack = it->second;
+            if (!pack.time) {
+                pack.time = time;
+            }
+            if (pending && !pack.verified) {
+                pack.verified.emplace();
+                pack.unchecked = pack.pages;
+            }
+        }
+        if (!legacy) {
+            frame_limit = limit;
+            next_pack = pack_limit;
+        }
+        // Compaction moves a frame without changing its id.
+        std::erase_if(bad_frames, [&](const auto& entry) {
+            const auto it = frames.find(entry.first);
+            if (it == frames.end()) {
+                return true;
+            }
+            it->second.damaged = entry.second;
+            it->second.skip_reuse = true;
+            return false;
+        });
+        table_hash = Checksum(bytes.data(), bytes.size());
         revision = file_revision;
         return in.ok;
+    }
+
+    void Schedule(bool prepare) noexcept {
+        std::scoped_lock lock{wake_mutex};
+        if (prepare) {
+            // A previous process may have stopped during its cleanup delay.
+            wanted |= !prepare_asked;
+            prepare_wanted |= !prepare_asked;
+        } else {
+            wanted = true;
+        }
+        if (!cleaner.joinable() &&
+            !TryStart(cleaner, [this](std::stop_token stop) { CleanerLoop(stop); })) {
+            return;
+        }
+        if (prepare_wanted) {
+            prepare_asked = true;
+        }
+        wake.notify_all();
     }
 
     void CleanerLoop(std::stop_token stop) {
@@ -1432,15 +1872,40 @@ private:
             bool prepare = false;
             {
                 std::unique_lock lock{wake_mutex};
-                wake.wait(lock, stop, [this] { return wanted || prepare_wanted; });
+                wake.wait(lock, stop, [this] { return wanted || prepare_wanted || retiring; });
                 prepare = prepare_wanted;
                 prepare_wanted = false;
             }
             if (prepare) {
-                Prepare();
+                try {
+                    Prepare(stop);
+                } catch (...) {
+                    std::scoped_lock lock{wake_mutex};
+                    prepare_asked = false;
+                }
             }
             {
                 std::unique_lock lock{wake_mutex};
+                if (!wanted && retiring) {
+                    lock.unlock();
+                    auto& registry = Registry();
+                    std::shared_ptr<MemoryStore> self;
+                    std::jthread previous;
+                    std::scoped_lock both{registry.mutex, wake_mutex};
+                    // The root can reopen and queue work before both locks are held.
+                    if (!retiring || wanted || prepare_wanted) {
+                        continue;
+                    }
+                    const auto it = std::ranges::find_if(registry.stores, [this](const auto& item) {
+                        return item.second.get() == this;
+                    });
+                    if (it != registry.stores.end() && it->second.get() == this) {
+                        self = std::move(it->second);
+                        registry.stores.erase(it);
+                        previous = std::exchange(registry.finished, std::move(cleaner));
+                    }
+                    return;
+                }
                 if (!wanted) {
                     continue;
                 }
@@ -1449,16 +1914,19 @@ private:
             // The game runs first: the cleanup comes a few seconds after the save.
             {
                 std::unique_lock lock{wake_mutex};
-                wake.wait_for(lock, stop, 3s, [] { return false; });
+                wake.wait_for(lock, stop, 3s, [this] { return retiring.load(); });
             }
             if (stop.stop_requested()) {
                 return;
             }
-            CleanUp(stop);
+            try {
+                CleanUp(stop);
+            } catch (...) {
+                // A later save schedules cleanup again.
+            }
         }
     }
 
-    std::mutex cleaning; ///< Held for a whole cleanup of this process
     std::mutex wake_mutex;
     std::condition_variable_any wake;
     bool wanted{};
@@ -1475,28 +1943,56 @@ public:
 
     /// `cleanup`: the holder gives the lock to a save or a restore that waits for it. A guard
     /// of a thread that holds the store's lock already is that lock again.
-    explicit StoreGuard(MemoryStore& store_, bool cleanup = false) : store{&store_} {
+    enum class Wait { Bounded, UntilStop, Once };
+
+    explicit StoreGuard(MemoryStore& store_, bool cleanup = false, Wait wait = Wait::Bounded,
+                        std::stop_token stop = {}) : store{&store_} {
         if (std::ranges::find(Held(), store) != Held().end()) {
             nested = true;
             return;
         }
+        using namespace std::chrono_literals;
+        const auto deadline = Clock::now() + 1s;
+        std::error_code ec;
+        std::filesystem::create_directories(store->folder, ec);
+        if (ec) {
+            return;
+        }
+        const auto path = store->folder / "lock";
         if (!cleanup) {
             ++store->waiting;
         }
-        lock = std::unique_lock{store->mutex};
+        lock = std::unique_lock{store->mutex, std::defer_lock};
+        while (!stop.stop_requested()) {
+            if (lock.try_lock()) {
+                bool busy{};
+                file_locked = file.TryLock(path, busy);
+                if (file_locked) {
+                    break;
+                }
+                lock.unlock();
+                // Shutdown joins the foreground action. Never wait for another process there.
+                if (!busy || wait != Wait::UntilStop) {
+                    break;
+                }
+            }
+            if (wait == Wait::Once ||
+                (Clock::now() >= deadline && (wait == Wait::Bounded || store->DeferIfRetiring()))) {
+                break;
+            }
+            std::this_thread::sleep_for(wait == Wait::UntilStop ? 25ms : 5ms);
+        }
         if (!cleanup) {
             --store->waiting;
         }
-        std::error_code ec;
-        std::filesystem::create_directories(store->folder, ec);
-        file_locked = file.Lock(store->folder / "lock");
         if (!file_locked) {
-            // No lock at all then: a guard of the same thread must not wait for this one.
-            lock.unlock();
+            return;
+        }
+        if (!store->CheckRevision(cleanup)) {
+            Unlock();
             return;
         }
         Held().push_back(store);
-        store->CheckRevision();
     }
 
     StoreGuard(StoreGuard&& other) noexcept {
@@ -1550,26 +2046,22 @@ private:
 
 namespace {
 
-std::mutex& StoresMutex() {
-    static std::mutex mutex;
-    return mutex;
-}
-
-std::map<std::string, std::shared_ptr<MemoryStore>>& Stores() {
-    static std::map<std::string, std::shared_ptr<MemoryStore>> stores;
-    return stores;
+std::filesystem::path StoreKey(const std::filesystem::path& root) {
+    std::error_code ec;
+    std::filesystem::path key = std::filesystem::weakly_canonical(root, ec);
+    return ec ? root : key;
 }
 
 std::shared_ptr<MemoryStore> StoreAt(const std::filesystem::path& root) {
-    std::error_code ec;
-    std::filesystem::path key = std::filesystem::weakly_canonical(root, ec);
-    if (ec) {
-        key = root;
-    }
-    std::scoped_lock lock{StoresMutex()};
-    auto& store = Stores()[key.generic_string()];
+    const auto key = StoreKey(root);
+    auto& registry = Registry();
+    std::scoped_lock lock{registry.mutex};
+    auto& store = registry.stores[key.generic_string()];
     if (!store) {
         store = std::make_shared<MemoryStore>(key);
+    }
+    if (store->retiring.exchange(false)) {
+        store->PrepareLater();
     }
     return store;
 }
@@ -1615,12 +2107,10 @@ std::optional<Table> ReadTable(MemoryStore& store, const std::filesystem::path& 
             return std::nullopt;
         }
     }
-    for (size_t i = 0; i < table->frames.size(); ++i) {
-        if (!store.Uses(table->frames[i], table->indexes[i])) {
-            error = fmt::format("the store {} lacks pages of {}", store.folder.generic_string(),
-                                path.generic_string());
-            return std::nullopt;
-        }
+    if (!store.CheckReferences(*table)) {
+        error = fmt::format("the store {} lacks pages of {}", store.folder.generic_string(),
+                            path.generic_string());
+        return std::nullopt;
     }
     return table;
 }
@@ -1657,7 +2147,7 @@ struct PendingImage::State {
     /// Held from the write to Settle(): a cleanup in any process finds every slot table then.
     StoreGuard guard;
     Table table;
-    std::vector<u32> packs; ///< The files that the write made
+    std::vector<std::filesystem::path> packs; ///< The files that the write made
     bool prepared{};
     bool attempted{}; ///< A write began: its pack and its pages in the index go on a failure
     bool written{};   ///< The write ended well: a commit can follow
@@ -1681,8 +2171,8 @@ PendingImage::~PendingImage() {
         // A write with no commit: the index has its pages, and a slot table has none of them.
         if (!state->frames_published) {
             std::error_code ec;
-            for (const u32 pack : state->packs) {
-                std::filesystem::remove(state->store->PackPath(pack), ec);
+            for (const auto& path : state->packs) {
+                std::filesystem::remove(path, ec);
             }
         }
         state->store->Forget();
@@ -1772,12 +2262,16 @@ bool WriteMemoryImage(const std::filesystem::path& store_root, const u8* base,
     const size_t workers = (std::min)(WorkerCount(), pieces.size());
     const size_t writers = (std::max<size_t>)(workers, 1);
     // A file of the store for each thread: numbers first_pack to first_pack + writers - 1.
+    if (pieces.size() > NoFrame - store.frame_limit || writers > ~u32{0} - store.next_pack) {
+        error = "the store has no free frame or pack numbers";
+        return false;
+    }
     const u32 first_pack = store.next_pack;
     store.next_pack += static_cast<u32>(writers);
     FrameWriter writer{writers, [&](size_t worker) {
                            return store.PackPath(first_pack + static_cast<u32>(worker));
                        }};
-    const u32 first_new_frame = static_cast<u32>(store.frames.size());
+    const u32 first_new_frame = store.frame_limit;
     std::atomic<u32> next_frame{first_new_frame};
     struct NewFrame {
         u32 frame;
@@ -1891,11 +2385,8 @@ bool WriteMemoryImage(const std::filesystem::path& store_root, const u8* base,
         [&](size_t worker_index) { writer.Finish(worker_index); });
     stats.times.pass_ms = MsSince(pass_start);
     const bool closed = writer.Close();
-    for (size_t worker = 0; worker < writers; ++worker) {
-        if (writer.Made(worker)) {
-            state.packs.push_back(first_pack + static_cast<u32>(worker));
-        }
-    }
+    state.packs = writer.Paths();
+    writer.ReleaseFiles();
     stats.times.threads = static_cast<u32>(workers);
     stats.times.file_writes = writer.Writes();
     stats.times.unbuffered = writer.Unbuffered();
@@ -1906,7 +2397,7 @@ bool WriteMemoryImage(const std::filesystem::path& store_root, const u8* base,
 
     // The new frames get their places, and the table its columns.
     const u32 frame_end = next_frame.load();
-    store.frames.resize(frame_end);
+    store.frame_limit = frame_end;
     for (size_t index = 0; index < work.size(); ++index) {
         const Worker& worker = work[index];
         std::unordered_map<u32, u64> place;
@@ -1923,8 +2414,7 @@ bool WriteMemoryImage(const std::filesystem::path& store_root, const u8* base,
                                         .pack = first_pack + static_cast<u32>(index),
                                         .size = made.size,
                                         .pages = made.pages,
-                                        .kind = made.kind,
-                                        .used = true};
+                                        .kind = made.kind};
         }
         stats.zero_pages += worker.zero;
         stats.new_pages += worker.fresh;
@@ -1936,7 +2426,7 @@ bool WriteMemoryImage(const std::filesystem::path& store_root, const u8* base,
         stats.times.work_zstd_ms += Ms(worker.times.zstd);
     }
     for (u32 frame = first_new_frame; frame < frame_end; ++frame) {
-        if (!store.frames[frame].used) {
+        if (!store.frames.contains(frame)) {
             error = "a frame of the save was not written";
             return false;
         }
@@ -1985,13 +2475,13 @@ bool CommitMemoryImage(PendingImage& pending, const std::filesystem::path& table
     // The new pages are safe on the disk before the frame table names them, and the frame
     // table before a slot table uses it. Until the slot table's rename, every table that
     // exists is whole.
-    for (const u32 pack : state.packs) {
-        if (!SyncFile(store.PackPath(pack))) {
-            error = fmt::format("cannot flush {}", store.PackPath(pack).generic_string());
+    for (const auto& path : state.packs) {
+        if (!SyncFile(path)) {
+            error = fmt::format("cannot flush {}", path.generic_string());
             return false;
         }
     }
-    const Written frames_written = store.SaveFrames();
+    const Written frames_written = store.SaveFrames(&state.table);
     // A frame table that is in place names the new pack, also when it is not safe on the disk.
     state.frames_published = state.frames_published || frames_written != Written::No;
     if (frames_written != Written::Durable) {
@@ -2052,16 +2542,21 @@ std::optional<std::span<const MemoryRange>> MemoryStoreLock::ReadRanges(u64 memo
 
 bool MemoryStoreLock::Restore(u8* base, u64 memory_size, MemoryImageStats& stats,
                               std::string& error, std::vector<MemoryRange>* restored,
-                              Progress* progress) {
+                              Progress* progress, MemoryRange keep) {
     const auto start = Clock::now();
     const u64 faults_before = GetProcessPageFaults();
     stats = {};
+    if (keep.offset % PageSize || keep.size % PageSize || keep.offset > memory_size ||
+        keep.size > memory_size - keep.offset) {
+        error = "the range to keep is not whole pages of guest memory";
+        return false;
+    }
     if (!ReadRanges(memory_size, error)) {
         return false;
     }
     MemoryStore& store = *state->store;
     const auto& table = state->table;
-    const std::vector<Piece> pieces = PiecesOf(table->ranges);
+    const std::vector<Piece> pieces = PiecesOf(table->ranges, keep);
     // The place of each stored page in the table's columns.
     std::vector<u32> column(table->kinds.size());
     {
@@ -2086,6 +2581,8 @@ bool MemoryStoreLock::Restore(u8* base, u64 memory_size, MemoryImageStats& stats
         std::vector<u8> stored;
         std::vector<u8> decoded = std::vector<u8>(BlockSize);
         u32 decoded_frame{NoFrame};
+        u32 failed_frame{NoFrame};
+        bool read_error{};
         std::vector<MemoryRange> changed;
         u64 fetched{};
         u64 restored_blocks{}, zeroed{}, frames_read{}, read_bytes{};
@@ -2097,7 +2594,8 @@ bool MemoryStoreLock::Restore(u8* base, u64 memory_size, MemoryImageStats& stats
     std::atomic<bool> unread{false};
     const SpreadOrder order{pieces.size()};
     stats.available_start_bytes = GetAvailablePhysicalMemory().value_or(0);
-    const auto mark_damaged = [&](size_t block) {
+    const auto mark_damaged = [&](Worker& worker, size_t block, u32 frame) {
+        worker.failed_frame = frame;
         size_t lowest = damaged.load();
         while (block < lowest && !damaged.compare_exchange_weak(lowest, block)) {
         }
@@ -2108,7 +2606,7 @@ bool MemoryStoreLock::Restore(u8* base, u64 memory_size, MemoryImageStats& stats
             return true;
         }
         worker.decoded_frame = NoFrame;
-        const Frame& frame = store.frames[frame_id];
+        const Frame& frame = std::as_const(store.frames).at(frame_id);
         const auto reading = Clock::now();
         constexpr size_t OpenPacks = 4;
         auto it = std::ranges::find(worker.packs, frame.pack, &std::pair<u32, std::ifstream>::first);
@@ -2128,31 +2626,24 @@ bool MemoryStoreLock::Restore(u8* base, u64 memory_size, MemoryImageStats& stats
         worker.times.file += read - reading;
         if (!file) {
             file.clear();
+            worker.failed_frame = frame_id;
+            worker.read_error = true;
             unread.store(true);
             return false;
         }
         ++worker.frames_read;
         worker.read_bytes += frame.size;
-        FrameHeader header{};
-        std::memcpy(&header, worker.stored.data(), sizeof(header));
-        const u64 raw_size = u64{frame.pages} * PageSize;
-        const u8* data = worker.stored.data() + sizeof(header);
-        bool valid = header.magic == FrameMagic && header.frame == frame_id &&
-                     header.pages == frame.pages &&
-                     header.data_size == frame.size - sizeof(header);
-        if (valid && frame.kind == FrameKind::Raw) {
-            valid = header.data_size == raw_size;
-            if (valid) {
-                std::memcpy(worker.decoded.data(), data, raw_size);
-            }
-        } else if (valid) {
-            valid = worker.context &&
-                    ZSTD_decompressDCtx(worker.context.get(), worker.decoded.data(), raw_size,
-                                        data, header.data_size) == raw_size;
+        if (frame.kind == FrameKind::Zstd && !worker.context) {
+            unread.store(true);
+            return false;
         }
+        const bool valid = DecodeFrame(frame_id, frame, worker.stored.data(), worker.decoded.data(),
+                                       worker.context.get());
         worker.times.zstd += Clock::now() - read;
         if (valid) {
             worker.decoded_frame = frame_id;
+        } else {
+            worker.failed_frame = frame_id;
         }
         return valid;
     };
@@ -2205,13 +2696,15 @@ bool MemoryStoreLock::Restore(u8* base, u64 memory_size, MemoryImageStats& stats
         for (size_t i = 0; i < fetch_count; ++i) {
             const auto [at, k] = fetch[i];
             if (!load_frame(worker, table->frames[at])) {
-                mark_damaged(block);
+                if (worker.failed_frame != NoFrame && !worker.read_error) {
+                    mark_damaged(worker, block, worker.failed_frame);
+                }
                 return;
             }
             const u8* const source = worker.decoded.data() + table->indexes[at] * PageSize;
             const auto checking = Clock::now();
             if (HashPage(source) != table->hashes[at]) {
-                mark_damaged(block);
+                mark_damaged(worker, block, table->frames[at]);
                 return;
             }
             std::memcpy(base + piece.offset + u64{k} * PageSize, source, PageSize);
@@ -2235,6 +2728,15 @@ bool MemoryStoreLock::Restore(u8* base, u64 memory_size, MemoryImageStats& stats
     });
     stats.times.pass_ms = MsSince(pass_start);
     stats.times.threads = static_cast<u32>((std::min)(WorkerCount(), pieces.size()));
+    if (damaged.load() != NoBlock || unread.load()) {
+        // A later load can retry a disk error. A save must use a fresh copy of those pages.
+        store.index_ready = false;
+        for (const Worker& worker : workers) {
+            if (worker.failed_frame != NoFrame) {
+                store.MarkFailed(worker.failed_frame, !worker.read_error);
+            }
+        }
+    }
     if (unread.load()) {
         error = fmt::format("cannot read the store {}", store.folder.generic_string());
         return false;
@@ -2277,8 +2779,8 @@ bool MemoryStoreLock::Restore(u8* base, u64 memory_size, MemoryImageStats& stats
     return true;
 }
 
-void MemoryStore::Prepare() {
-    const StoreGuard guard{*this};
+void MemoryStore::Prepare(std::stop_token stop) {
+    const StoreGuard guard{*this, true, StoreGuard::Wait::UntilStop, stop};
     std::string error;
     if (guard.Locked() && Open(error)) {
         static_cast<void>(BuildIndex());
@@ -2286,15 +2788,33 @@ void MemoryStore::Prepare() {
 }
 
 bool MemoryStore::CleanUp(std::stop_token stop) {
-    std::scoped_lock one_at_a_time{cleaning};
     // The cleanup holds the lock to its end, so no save or restore of any process runs in it.
     // It stops at once when a save or a restore of this process waits: the next one goes on.
-    StoreGuard guard{*this, true};
+    const auto wait = stop.stop_possible() ? StoreGuard::Wait::UntilStop : StoreGuard::Wait::Bounded;
+    StoreGuard guard{*this, true, wait, stop};
     std::string error;
     if (!guard.Locked() || !Open(error)) {
         return false;
     }
-    const auto give_way = [&] { return stop.stop_requested() || waiting.load() > 0; };
+    const int exceptions = std::uncaught_exceptions();
+    const auto discard = ::detail::MakeScopeGuard([&] {
+        if (std::uncaught_exceptions() > exceptions) {
+            // Removal and compaction can change the index before the frame table is published.
+            Forget();
+        }
+    });
+    const auto give_way = [&] {
+        if (stop.stop_requested()) {
+            return true;
+        }
+        if (waiting.load() == 0) {
+            return false;
+        }
+        if (stop.stop_possible()) {
+            CleanUpLater();
+        }
+        return true;
+    };
     // Which frames the slot tables use.
     std::vector<std::filesystem::path> tables;
     std::vector<std::filesystem::path> folders{root};
@@ -2305,11 +2825,13 @@ bool MemoryStore::CleanUp(std::stop_token stop) {
     // that a table left: a power loss cannot give back a slot table (renamed or deleted
     // before) whose frames go. No save renames slot folders while the cleanup holds the lock.
     for (const auto& slot_folder : folders) {
-        if (!SyncFolderNames(slot_folder)) {
+        if (give_way() || !SyncFolderNames(slot_folder)) {
             return false;
         }
     }
-    std::vector<bool> live(frames.size());
+    for (auto& [id, frame] : frames) {
+        frame.live = false;
+    }
     for (const auto& path : tables) {
         if (give_way()) {
             return false;
@@ -2324,24 +2846,21 @@ bool MemoryStore::CleanUp(std::stop_token stop) {
         if (table->store != id) {
             continue;
         }
+        // A missing pack does not change which frames the table uses.
         for (size_t i = 0; i < table->frames.size(); ++i) {
-            if (!Uses(table->frames[i], table->indexes[i])) {
-                // The table names frames that the frame table lacks: the store is not whole,
-                // and nothing is taken out of it.
+            const auto it = frames.find(table->frames[i]);
+            if (it == frames.end() || table->indexes[i] >= it->second.pages) {
                 return false;
             }
-            live[table->frames[i]] = true;
+            it->second.live = true;
         }
     }
-    bool removed = false;
-    for (u32 frame = 0; frame < frames.size(); ++frame) {
-        if (frames[frame].used && !live[frame]) {
-            frames[frame].used = false;
-            removed = true;
-        }
+    if (give_way()) {
+        return false;
     }
-    if (removed) {
-        index.RemoveIf([&](u32 frame) { return frame < live.size() && !live[frame]; });
+    if (boost::unordered::erase_if(frames, [](const auto& item) { return !item.second.live; })) {
+        index.RemoveIf([&](u32 frame) { return !frames.contains(frame); });
+        std::erase_if(bad_frames, [&](const auto& entry) { return !frames.contains(entry.first); });
     }
     // The frame table on the disk is the one in RAM, safe on the disk, before any file goes:
     // a file that it does not name is then of no frame table that a power loss gives back.
@@ -2353,9 +2872,11 @@ bool MemoryStore::CleanUp(std::stop_token stop) {
     // The files that no frame uses go. The used frames of a file that is more than half unused
     // go to a new file.
     std::map<u32, u64> used_bytes;
-    for (const Frame& frame : frames) {
-        if (frame.used) {
-            used_bytes[frame.pack] += frame.size;
+    std::unordered_set<u32> damaged_packs;
+    for (const auto& [number, frame] : frames) {
+        used_bytes[frame.pack] += frame.size;
+        if (frame.skip_reuse) {
+            damaged_packs.insert(frame.pack);
         }
     }
     std::vector<u32> compact;
@@ -2380,14 +2901,22 @@ bool MemoryStore::CleanUp(std::stop_token stop) {
         }
     }
     for (const u32 pack : compact) {
+        if (give_way() || next_pack == ~u32{0}) {
+            return false;
+        }
+        if (damaged_packs.contains(pack) || !CheckPack(pack) || packs.at(pack).verified) {
+            continue;
+        }
         const u32 target = next_pack++;
         FrameWriter writer{1, [&](size_t) { return PackPath(target); }};
         std::ifstream source{PackPath(pack), std::ios::binary};
         bool ok = static_cast<bool>(source);
         std::vector<u8> bytes;
-        for (u32 frame = 0; ok && frame < frames.size(); ++frame) {
-            const Frame& info = frames[frame];
-            if (!info.used || info.pack != pack) {
+        for (const auto& [frame, info] : frames) {
+            if (!ok) {
+                break;
+            }
+            if (info.pack != pack) {
                 continue;
             }
             if (give_way()) {
@@ -2406,23 +2935,22 @@ bool MemoryStore::CleanUp(std::stop_token stop) {
         writer.Finish(0);
         // Windows does not delete a file that a stream has open.
         source.close();
-        ok = writer.Close() && ok && (!writer.Made(0) || SyncFile(PackPath(target)));
+        ok = writer.Close() && ok && SyncFile(PackPath(target));
         if (!ok) {
-            std::filesystem::remove(PackPath(target), ec);
             return false;
         }
         for (const auto& [frame, offset] : writer.Placed(0)) {
             frames[frame].pack = target;
             frames[frame].offset = offset;
         }
-        const Written written = SaveFrames();
+        const Written written = SaveFrames(nullptr, target);
+        if (written != Written::No) {
+            writer.ReleaseFiles();
+        }
         if (written != Written::Durable) {
             // Not written: the frame table on the disk names the old file, and the new one
             // goes. Not safe on the disk: either can be the one it names, and both stay.
             Forget();
-            if (written == Written::No) {
-                std::filesystem::remove(PackPath(target), ec);
-            }
             return false;
         }
         std::filesystem::remove(PackPath(pack), ec);
@@ -2431,6 +2959,24 @@ bool MemoryStore::CleanUp(std::stop_token stop) {
 }
 
 void PrepareMemoryStoreLater(const std::filesystem::path& store_root) {
+    // A restart of the same title keeps its index. Other stores finish pending work first.
+    const auto key = StoreKey(store_root).generic_string();
+    auto& registry = Registry();
+    std::vector<std::shared_ptr<MemoryStore>> idle;
+    {
+        std::scoped_lock lock{registry.mutex};
+        for (auto it = registry.stores.begin(); it != registry.stores.end();) {
+            auto& store = it->second;
+            if (it->first == key) {
+                store->retiring = false;
+            } else if (store.use_count() == 1 && !store->ReleaseOnWorker()) {
+                idle.push_back(std::move(store));
+                it = registry.stores.erase(it);
+                continue;
+            }
+            ++it;
+        }
+    }
     std::error_code ec;
     if (std::filesystem::is_regular_file(store_root / StoreFolder / "store.id", ec)) {
         StoreAt(store_root)->PrepareLater();
@@ -2448,12 +2994,15 @@ bool CleanUpMemoryStoreNow(const std::filesystem::path& store_root) {
     return StoreAt(store_root)->CleanUp(std::stop_token{});
 }
 
+bool HasMemoryStoreForTests(const std::filesystem::path& store_root) {
+    const auto key = StoreKey(store_root).generic_string();
+    auto& registry = Registry();
+    std::scoped_lock lock{registry.mutex};
+    return registry.stores.contains(key);
+}
+
 void ForgetMemoryStores() {
-    std::map<std::string, std::shared_ptr<MemoryStore>> stores;
-    {
-        std::scoped_lock lock{StoresMutex()};
-        stores.swap(Stores());
-    }
+    Registry().Clear();
 }
 
 void SetPackWriteFailuresForTests(std::function<u32()> fail) {
@@ -2490,27 +3039,20 @@ const u8* BlockSnapshot::Find(u64 offset) const {
 
 void RunWithMemoryPass(const std::function<void()>& pass, const std::function<void()>& here) {
     std::exception_ptr pass_error;
-    std::thread thread;
-    try {
-        thread = std::thread{[&pass, &pass_error] {
-            try {
-                pass();
-            } catch (...) {
-                pass_error = std::current_exception();
-            }
-        }};
-    } catch (const std::system_error&) {
-        pass();
+    const auto run = [&] {
+        try {
+            pass();
+        } catch (...) {
+            pass_error = std::current_exception();
+        }
+    };
+    {
+        std::jthread thread;
+        if (!TryStart(thread, run)) {
+            run();
+        }
         here();
-        return;
     }
-    try {
-        here();
-    } catch (...) {
-        thread.join();
-        throw;
-    }
-    thread.join();
     if (pass_error) {
         std::rethrow_exception(pass_error);
     }

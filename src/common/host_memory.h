@@ -89,6 +89,21 @@ public:
     /// Bytes Map, Unmap and Protect have covered since start.
     static u64 MappedBytes() noexcept;
 
+#ifdef _WIN32
+    /// A stopped load can report a broken partial remap and keep the game suspended.
+    /// Outside a load the caller cannot recover from losing a retained view.
+    class MappingRestore {
+    public:
+        explicit MappingRestore(const HostMemory& arena);
+        ~MappingRestore();
+        MappingRestore(const MappingRestore&) = delete;
+        MappingRestore& operator=(const MappingRestore&) = delete;
+
+    private:
+        const HostMemory* previous;
+    };
+#endif
+
     /// Pages the kernel hands out (cleared or not).
     void MarkUsed(size_t physical_offset, size_t length);
 

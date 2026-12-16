@@ -105,6 +105,7 @@ add_executable(tests
     common/restore_eden_path.cpp
     common/dkb_cpu_trace.cpp
     common/dkb_frame_trace.cpp
+    audio_core/limiter_state.cpp
     audio_core/nx2_sysmix.cpp
     audio_core/nx2_input_service.cpp
     audio_core/audio_in.cpp
@@ -237,6 +238,7 @@ add_executable(tests
     video_core/query_flush_race.cpp
     video_core/query_prefix_scan.cpp
     video_core/query_stream.cpp
+    video_core/savestate_samples.cpp
     video_core/pipeline_optimization.cpp
     video_core/spirv_atomic_retry.cpp
     video_core/spirv_storage_alignment.cpp
@@ -547,6 +549,10 @@ else()
     add_test(NAME tests COMMAND tests)
 endif()
 
+# A broken cancellation can block the store waiter. Bound this case separately.
+add_test(NAME prefill_cancel COMMAND tests "[.prefill-cancel]")
+set_tests_properties(prefill_cancel PROPERTIES TIMEOUT 15)
+
 # The query prefix scans built with QUERY_SCAN_CHECK_BOUNDS, which count out-of-range indices.
 set(QUERY_SCAN_SHADER_DIR ${CMAKE_CURRENT_BINARY_DIR}/query_scan_shaders)
 set(QUERY_SCAN_HOST_SHADERS ${PROJECT_SOURCE_DIR}/src/video_core/host_shaders)
@@ -607,6 +613,13 @@ if ((HAS_NCE AND LINUX) OR HAS_HYPERVISOR)
         arm_cpu_guest_dynarmic arm_cpu_guest_${native_backend}_fault
         arm_cpu_guest_${native_backend}_permission_fault
         PROPERTIES LABELS arm_cpu_guest RESOURCE_LOCK arm_cpu_guest TIMEOUT 35)
+endif()
+
+if (ENABLE_QT)
+    add_executable(save_state_hotkey_tests lichii/save_state_hotkeys.cpp)
+    target_link_libraries(save_state_hotkey_tests PRIVATE qt_common common frontend_common
+        Qt6::Widgets Catch2::Catch2WithMain ${PLATFORM_LIBRARIES})
+    add_test(NAME save_state_hotkey_tests COMMAND save_state_hotkey_tests)
 endif()
 
 add_executable(profile_migration_tests

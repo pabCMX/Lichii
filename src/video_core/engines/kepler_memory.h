@@ -37,6 +37,8 @@ namespace Tegra::Engines {
     (offsetof(Tegra::Engines::KeplerMemory::Regs, field_name) / sizeof(u32))
 
 class KeplerMemory final : public EngineInterface {
+    friend struct ::VideoCommon::GpuTrace::StateAccess;
+
 public:
     explicit KeplerMemory(MemoryManager& memory_manager);
 

@@ -349,6 +349,13 @@ public:
     [[nodiscard]] bool HasPendingStartedThreads() const {
         return !m_pending_started_threads.empty();
     }
+    const auto& PendingStartedThreads() const {
+        return m_pending_started_threads;
+    }
+    // The slab image already includes the references held by this list.
+    void RestoreStartedThreads(std::vector<KThread*> children) {
+        m_pending_started_threads = std::move(children);
+    }
     [[nodiscard]] bool IsSuspendAtSvcExitArmed() const {
         return m_suspend_at_svc_exit.load(std::memory_order_relaxed);
     }
@@ -404,6 +411,9 @@ public:
     bool IsUserThread() const {
         return m_parent != nullptr;
     }
+
+    /// The object addresses of a WaitSynchronization in an unrelocated thread slot.
+    static bool ReadWaitObjects(const u8* slot, std::vector<u64>& objects);
 
     std::span<KSynchronizationObject*> GetSynchronizationObjectBuffer() {
         return m_sync_object_buffer.sync_objects;
@@ -737,11 +747,6 @@ public:
     /// The queue object of a thread that sleeps (KThread::Sleep), in host memory. For a save
     /// state that gives a thread a new host stack.
     [[nodiscard]] static std::unique_ptr<KThreadQueue> MakeSleepWaitQueue(KernelCore& kernel);
-
-    /// Gives the thread a new host stack that starts at `entry`, and drops the old one with
-    /// everything on it. `wait_queue`, when not null, takes the place of the queue object that
-    /// was on the old stack. The thread must not run on a core.
-    void RebuildHostContext(std::function<void()>&& entry, KThreadQueue* wait_queue);
 
     void BeginWait(KernelCore& kernel, KThreadQueue* queue);
     void NotifyAvailable(KernelCore& kernel, KSynchronizationObject* signaled_object, Result wait_result);

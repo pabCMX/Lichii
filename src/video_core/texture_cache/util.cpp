@@ -510,7 +510,7 @@ template <u32 GOB_EXTENT>
     return num_slices;
 }
 
-void SwizzlePitchLinearImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr,
+void SwizzlePitchLinearImage(auto& gpu_memory, GPUVAddr gpu_addr,
                              const ImageInfo& info, const BufferImageCopy& copy,
                              std::span<const u8> memory) {
     ASSERT(copy.image_offset.z == 0);
@@ -532,7 +532,7 @@ void SwizzlePitchLinearImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr
     }
 }
 
-void SwizzleBlockLinearImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr,
+void SwizzleBlockLinearImage(auto& gpu_memory, GPUVAddr gpu_addr,
                              const ImageInfo& info, const BufferImageCopy& copy,
                              std::span<const u8> input, const LevelInfo& level_info,
                              const LevelArray& sizes, size_t layer_stride, u8* direct,
@@ -2197,7 +2197,39 @@ boost::container::small_vector<SwizzleParameters, 16> FullUploadSwizzles(const I
     return params;
 }
 
-void SwizzleImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageInfo& info,
+boost::container::small_vector<BufferImageCopy, 16> GpuLayerCopies(const ImageBase& image) {
+    const auto& info = image.info;
+    const auto levels = FullDownloadCopies(info);
+    // SwizzleImage advances by the calculated stride within each run. Start a new
+    // run at the guest address of each layer when the render target adds padding.
+    const bool contiguous = info.layer_stride == CalculateLayerStride(info);
+    boost::container::small_vector<BufferImageCopy, 16> copies;
+    const auto cpu_layer = [&](s32 layer) {
+        return (image.dirty_layers[layer / 64] & (u64{1} << (layer % 64))) != 0;
+    };
+    size_t offset{};
+    for (s32 layer = 0; layer < info.resources.layers;) {
+        if (cpu_layer(layer)) {
+            ++layer;
+            continue;
+        }
+        const s32 first = layer++;
+        while (contiguous && layer < info.resources.layers && !cpu_layer(layer)) {
+            ++layer;
+        }
+        for (auto copy : levels) {
+            copy.image_subresource.base_layer = first;
+            copy.image_subresource.num_layers = layer - first;
+            copy.buffer_offset = Common::AlignUp(offset, 4);
+            copy.buffer_size = copy.buffer_size / info.resources.layers * (layer - first);
+            copies.push_back(copy);
+            offset = copy.buffer_offset + copy.buffer_size;
+        }
+    }
+    return copies;
+}
+
+static void SwizzleImageImpl(auto& gpu_memory, GPUVAddr gpu_addr, const ImageInfo& info,
                   std::span<const BufferImageCopy> copies, std::span<const u8> memory,
                   Common::ScratchBuffer<u8>& tmp_buffer) {
     const bool is_pitch_linear = info.type == ImageType::Linear;
@@ -2251,6 +2283,56 @@ void SwizzleImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const Ima
                                     layer_stride, direct, tmp_buffer);
         }
     }
+}
+
+void SwizzleImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageInfo& info,
+                  std::span<const BufferImageCopy> copies, std::span<const u8> memory,
+                  Common::ScratchBuffer<u8>& tmp_buffer) {
+    SwizzleImageImpl(gpu_memory, gpu_addr, info, copies, memory, tmp_buffer);
+}
+
+std::vector<std::pair<DAddr, DAddr>> SwizzleImageRanges(
+    Tegra::MaxwellDeviceMemoryManager& memory, GPUVAddr gpu_addr, const ImageInfo& info,
+    std::span<const BufferImageCopy> copies, std::span<const u8> data,
+    Common::ScratchBuffer<u8>& tmp_buffer, std::span<const ImageMapView> writable) {
+    std::vector<std::pair<DAddr, DAddr>> written;
+    struct Destination {
+        Tegra::MaxwellDeviceMemoryManager& memory;
+        std::span<const ImageMapView> ranges;
+        std::vector<std::pair<DAddr, DAddr>>& written;
+        u8* GetSpan(GPUVAddr, size_t) const {
+            return nullptr;
+        }
+        void Copy(GPUVAddr address, u8* out, const u8* in, size_t size) const {
+            for (const auto& view : ranges) {
+                const auto at = (std::max)(view.gpu_addr, address);
+                const auto end = (std::min)(view.gpu_addr + view.size, address + size);
+                if (at >= end) {
+                    continue;
+                }
+                const auto device = view.cpu_addr + (at - view.gpu_addr);
+                if (out) {
+                    memory.ReadBlockUnsafe(device, out + (at - address), end - at);
+                } else {
+                    memory.WriteBlockUnsafe(device, in + (at - address), end - at);
+                    if (!written.empty() && written.back().second == device) {
+                        written.back().second += end - at;
+                    } else {
+                        written.emplace_back(device, device + (end - at));
+                    }
+                }
+            }
+        }
+        void ReadBlockUnsafe(GPUVAddr address, u8* bytes, size_t size) const {
+            std::memset(bytes, 0, size);
+            Copy(address, bytes, nullptr, size);
+        }
+        void WriteBlockUnsafe(GPUVAddr address, const u8* bytes, size_t size) const {
+            Copy(address, nullptr, bytes, size);
+        }
+    } destination{memory, writable, written};
+    SwizzleImageImpl(destination, gpu_addr, info, copies, data, tmp_buffer);
+    return written;
 }
 
 bool ScaledImageFits(const ImageInfo& info, const Settings::ResolutionScalingInfo& resolution,

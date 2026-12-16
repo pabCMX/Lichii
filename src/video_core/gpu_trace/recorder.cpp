@@ -305,6 +305,10 @@ bool Snapshot(Recorder& r, Core::System& system) {
     for (const auto& channel : channels) {
         if (channel->initialized) {
             StateAccess::Settle(*channel);
+            if (!StateAccess::UploadsFit(*channel)) {
+                r.last_error = "an unfinished GPU upload exceeds 16 MiB";
+                return false;
+            }
         }
     }
     r.writer = std::make_unique<Writer>(r.options.path);

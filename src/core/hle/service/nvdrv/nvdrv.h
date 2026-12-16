@@ -11,6 +11,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <vector>
 #include "common/container/unordered_map.h"
 
 #include "common/common_types.h"
@@ -18,6 +19,10 @@
 #include "core/hle/service/nvdrv/core/container.h"
 #include "core/hle/service/nvdrv/nvdata.h"
 #include "core/hle/service/service.h"
+
+namespace Tegra {
+class MemoryManager;
+}
 
 namespace Core {
 class System;
@@ -95,6 +100,9 @@ public:
 
     /// A save state: the host-side state of the open devices and of the container.
     void CaptureHostState(Core::SaveState::HostCapture& capture);
+
+    /// Open devices own these spaces until the services resume.
+    std::vector<Tegra::MemoryManager*> AddressSpacesAtStop() const;
 
 private:
     friend class EventInterface;

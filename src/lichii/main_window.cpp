@@ -2528,11 +2528,12 @@ void MainWindow::OnPrepareForSleep(bool prepare_sleep) {
             PauseAutomatically();
         }
     } else {
-        // A waiting pause for the background stays: only the one for the sleep goes.
-        if (QGuiApplication::applicationState() == Qt::ApplicationActive) {
-            auto_pause_after_state = false;
-        }
-        if (!QtCommon::emu_thread->IsRunning() && auto_paused) {
+        const auto wake = SaveStateActions::AfterWake(
+            auto_pause_after_state, auto_paused,
+            QGuiApplication::applicationState() != Qt::ApplicationActive,
+            UISettings::values.pause_when_in_background.GetValue());
+        auto_pause_after_state = wake.queued;
+        if (wake.resume && !QtCommon::emu_thread->IsRunning()) {
             auto_paused = false;
             OnStartGame();
         }
@@ -4874,8 +4875,12 @@ void MainWindow::OnLoadComplete() {
     // so that the first save does not build it while the game stands still. The pre-fill of the
     // store runs on its own schedule from now on.
     if (const std::filesystem::path folder = StateSlotFolder(1); !folder.empty()) {
-        Common::SaveState::PrepareMemoryStoreLater(folder.parent_path());
-        QtCommon::system->SaveStates().Prefill().Start(folder.parent_path());
+        try {
+            Common::SaveState::PrepareMemoryStoreLater(folder.parent_path());
+            QtCommon::system->SaveStates().Prefill().Start(folder.parent_path());
+        } catch (const std::exception& error) {
+            LOG_WARNING(Frontend, "Cannot start save state preparation: {}", error.what());
+        }
     }
 
     if (RunningUnderGamescope()) {
@@ -7485,10 +7490,10 @@ void MainWindow::StartStateAction(int slot, bool save) {
                 break;
             case Kind::Changed:
                 result.mark += tr(": incompatible state");
-                result.message = failed.arg(
-                    tr("the state does not match the running game (%1). Load it during "
-                       "gameplay with the same Lichii build that saved it.")
-                        .arg(reason));
+                result.message =
+                    failed.arg(tr("the state does not match the running game (%1). Load it during "
+                                  "gameplay with the same Lichii build and game version.")
+                                   .arg(reason));
                 break;
             case Kind::Moment:
                 result.mark += tr(": try again later");
@@ -7499,16 +7504,15 @@ void MainWindow::StartStateAction(int slot, bool save) {
             case Kind::Storage:
                 result.mark += save ? tr(": the file could not be written")
                                     : tr(": the file could not be read");
-                result.message = failed.arg(
-                    (save ? tr("it could not be written to %1. Check the free space on that disk.")
-                          : tr("its files in %1 could not be read."))
-                        .arg(place));
+                result.message = failed.arg(reason);
                 break;
             }
         } catch (const std::exception& error) {
             LOG_WARNING(Frontend, "Save state {} of slot {}: {}", save ? "save" : "load", slot,
                         error.what());
             result.message = failed.arg(QString::fromUtf8(error.what()));
+        } catch (...) {
+            result.message = failed.arg(tr("unexpected error"));
         }
         return result;
     }));

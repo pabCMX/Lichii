@@ -1801,17 +1801,21 @@ void GpuSplit::WaitRender(std::source_location site) {
     }
 }
 
-void GpuSplit::WaitRenderIdle() {
+bool GpuSplit::WaitRenderIdle(std::chrono::steady_clock::time_point deadline) {
     if (!render_follower) {
-        return;
+        return true;
     }
     for (u32 spins = 0; render_follower->Floor() != ~u64{0}; ++spins) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
         if (spins < 4096) {
             Pause();
         } else {
             std::this_thread::yield();
         }
     }
+    return true;
 }
 
 void GpuSplit::SiteCounts::Note(const std::source_location& site, bool parked) {

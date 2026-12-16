@@ -202,6 +202,7 @@ void EmulatedController::ReloadFromSettings() {
     }
 
     Disconnect();
+    configured_connected = player.connected;
     if (player.connected) {
         Connect();
     }
@@ -752,6 +753,7 @@ void EmulatedController::DisableConfiguration() {
     }
 
     // Apply temporary connected status to the real controller
+    configured_connected.store(tmp_is_connected.load());
     if (tmp_is_connected != is_connected) {
         if (tmp_is_connected) {
             Connect();
@@ -1769,7 +1771,7 @@ void EmulatedController::SetGyroscopeZeroDriftMode(GyroscopeZeroDriftMode mode) 
 }
 
 void EmulatedController::SetSupportedNpadStyleTag(NpadStyleTag supported_styles) {
-    supported_style_tag = supported_styles;
+    supported_style_tag.store(supported_styles.raw, std::memory_order_relaxed);
     if (!is_connected) {
         return;
     }
@@ -1794,7 +1796,7 @@ void EmulatedController::SetSupportedNpadStyleTag(NpadStyleTag supported_styles)
     Disconnect();
 
     // Fallback Fullkey controllers to Pro controllers
-    if (IsControllerFullkey() && supported_style_tag.fullkey) {
+    if (IsControllerFullkey() && supported_styles.fullkey) {
         LOG_WARNING(Service_HID, "Reconnecting controller type {} as Pro controller", npad_type.load());
         SetNpadStyleIndex(NpadStyleIndex::Fullkey);
         Connect();
@@ -1802,7 +1804,7 @@ void EmulatedController::SetSupportedNpadStyleTag(NpadStyleTag supported_styles)
     }
 
     // Fallback Dual joycon controllers to Pro controllers
-    if (npad_type == NpadStyleIndex::JoyconDual && supported_style_tag.fullkey) {
+    if (npad_type == NpadStyleIndex::JoyconDual && supported_styles.fullkey) {
         LOG_WARNING(Service_HID, "Reconnecting controller type {} as Pro controller", npad_type.load());
         SetNpadStyleIndex(NpadStyleIndex::Fullkey);
         Connect();
@@ -1810,7 +1812,7 @@ void EmulatedController::SetSupportedNpadStyleTag(NpadStyleTag supported_styles)
     }
 
     // Fallback Pro controllers to Dual joycon
-    if (npad_type == NpadStyleIndex::Fullkey && supported_style_tag.SupportsJoyDual()) {
+    if (npad_type == NpadStyleIndex::Fullkey && supported_styles.SupportsJoyDual()) {
         LOG_WARNING(Service_HID, "Reconnecting controller type {} as Dual Joycons", npad_type.load());
         SetNpadStyleIndex(NpadStyleIndex::JoyconDual);
         Connect();
@@ -1836,18 +1838,19 @@ bool EmulatedController::IsControllerFullkey(bool use_temporary_value) const {
 
 bool EmulatedController::IsControllerSupported(bool use_temporary_value) const {
     const auto type = is_configuring.load() && use_temporary_value ? tmp_npad_type.load() : npad_type.load();
+    const NpadStyleTag styles{supported_style_tag.load(std::memory_order_relaxed)};
     switch (type) {
-    case NpadStyleIndex::Fullkey:     return bool(supported_style_tag.fullkey);
-    case NpadStyleIndex::Handheld:    return bool(supported_style_tag.handheld);
-    case NpadStyleIndex::JoyconDual:  return supported_style_tag.SupportsJoyDual();
-    case NpadStyleIndex::JoyconLeft:  return bool(supported_style_tag.joycon_left);
-    case NpadStyleIndex::JoyconRight: return bool(supported_style_tag.joycon_right);
-    case NpadStyleIndex::GameCube:    return bool(supported_style_tag.gamecube);
-    case NpadStyleIndex::Pokeball:    return bool(supported_style_tag.palma);
-    case NpadStyleIndex::NES:         return bool(supported_style_tag.lark);
-    case NpadStyleIndex::SNES:        return bool(supported_style_tag.lucia);
-    case NpadStyleIndex::N64:         return bool(supported_style_tag.lagoon);
-    case NpadStyleIndex::SegaGenesis: return bool(supported_style_tag.lager);
+    case NpadStyleIndex::Fullkey:     return bool(styles.fullkey);
+    case NpadStyleIndex::Handheld:    return bool(styles.handheld);
+    case NpadStyleIndex::JoyconDual:  return styles.SupportsJoyDual();
+    case NpadStyleIndex::JoyconLeft:  return bool(styles.joycon_left);
+    case NpadStyleIndex::JoyconRight: return bool(styles.joycon_right);
+    case NpadStyleIndex::GameCube:    return bool(styles.gamecube);
+    case NpadStyleIndex::Pokeball:    return bool(styles.palma);
+    case NpadStyleIndex::NES:         return bool(styles.lark);
+    case NpadStyleIndex::SNES:        return bool(styles.lucia);
+    case NpadStyleIndex::N64:         return bool(styles.lagoon);
+    case NpadStyleIndex::SegaGenesis: return bool(styles.lager);
     default: return false;
     }
 }

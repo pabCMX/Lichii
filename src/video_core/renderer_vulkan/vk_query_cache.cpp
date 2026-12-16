@@ -197,7 +197,7 @@ public:
             .pNext = nullptr,
             .flags = 0,
             .size = 8,
-            .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
             .queueFamilyIndexCount = 0,
             .pQueueFamilyIndices = nullptr,
@@ -281,6 +281,34 @@ public:
         return !pending_sync.empty();
     }
 
+    std::optional<u64> SaveCounter() {
+        return VideoCommon::ResolveSamplesWindow(bank_pool, current_query, scheduler.CurrentTick() - 1,
+                                                 amend_value, has_gpu_carry, reset_boundaries);
+    }
+
+    void RestoreCounter(std::optional<u64> count) {
+        AbandonCurrentQuery();
+        num_slots_used = 0;
+        reset_boundaries.clear();
+        // The last submission at the stop can queue a reset after the fence drain.
+        // The CPU sum follows that reset and precedes the next report.
+        rasterizer->SyncOperation([this, value = count.value_or(0)] {
+            amend_value = accumulation_value = value;
+        });
+        has_gpu_carry = count.has_value();
+        if (!count) {
+            return;
+        }
+        // The prefix scan has a transfer-to-compute barrier before it reads the carry.
+        scheduler.RequestOutsideRenderPassOperationContext();
+        scheduler.Record([buffer = *accumulation_buffer, value = *count](vk::CommandBuffer cmdbuf) {
+            cmdbuf.UpdateBuffer(buffer, 0, sizeof(value), &value);
+        });
+        // An empty slot lets a report before the first draw use the same scan as any other.
+        StartCounter();
+        PauseCounter();
+    }
+
     /// For a save state's report. On the thread that owns the rasterizer.
     VideoCore::SamplesCounterState CounterState() {
         std::scoped_lock lk(flush_guard);
@@ -317,6 +345,10 @@ public:
         PauseCounter();
         const auto driver_id = device.GetDriverID();
         if (IsTilerQueryDriver(driver_id)) {
+            // The host keeps the slots on tilers. No GPU scan carries a sum across a reset.
+            if (!reset_boundaries.empty()) {
+                has_gpu_carry = false;
+            }
             pending_sync.clear();
             reset_boundaries.clear();
             for (size_t i = 0; i < sync_values_stash_count; ++i) {
@@ -1751,6 +1783,14 @@ QueryCacheRuntime::~QueryCacheRuntime() = default;
 
 VideoCore::SamplesCounterState QueryCacheRuntime::SamplesCounter() {
     return impl->sample_streamer.CounterState();
+}
+
+std::optional<u64> QueryCacheRuntime::SaveSamplesCounter() {
+    return impl->sample_streamer.SaveCounter();
+}
+
+void QueryCacheRuntime::RestoreSamplesCounter(std::optional<u64> count) {
+    impl->sample_streamer.RestoreCounter(count);
 }
 
 VideoCommon::StreamerInterface* QueryCacheRuntime::GetStreamerInterface(QueryType query_type) {

@@ -145,9 +145,8 @@ bool Writer::Finish() {
     }
     Write(RecordType::End, std::span<const u8>{});
     impl->Compress({}, ZSTD_e_end);
-    const bool ok = !impl->failed && std::fflush(impl->file.get()) == 0;
-    impl->file.reset();
-    return ok;
+    const bool closed = std::fclose(impl->file.release()) == 0;
+    return closed && !impl->failed;
 }
 
 struct Reader::Impl {

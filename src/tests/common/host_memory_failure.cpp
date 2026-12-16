@@ -4,7 +4,10 @@
 #include <utility>
 #include <catch2/catch_test_macros.hpp>
 #ifdef _WIN32
+#include <stdexcept>
+#include <string_view>
 #include <windows.h>
+#include "common/dynamic_library.h"
 #elif defined(HAS_NCE)
 #include <unistd.h>
 #endif
@@ -84,6 +87,89 @@ TEST_CASE("Native and JIT fastmem reuse the same arena without sharing address m
     memory.VirtualBasePointer()[offset] = 23;
     CHECK(memory.BackingBasePointer()[2 * page_size] == 23);
     CHECK(memory.BackingBasePointer()[page_size] == 17);
+}
+#endif
+
+#if defined(_WIN32) && defined(MEM_PRESERVE_PLACEHOLDER)
+static bool Mapped(Common::HostMemory& memory, size_t offset) {
+    MEMORY_BASIC_INFORMATION info{};
+    return VirtualQuery(memory.VirtualBasePointer() + offset, &info, sizeof(info)) == sizeof(info) &&
+           info.State == MEM_COMMIT && info.Type == MEM_MAPPED;
+}
+
+TEST_CASE("A failed Windows map does not publish a backing offset", "[host_memory_failure]") {
+    Common::HostMemory memory{0x40000, 0x400000};
+    auto* const base = memory.VirtualBasePointer();
+    REQUIRE(base != nullptr);
+    constexpr auto perms = Common::MemoryPermission::ReadWrite;
+    memory.Map(0x80000, 0, 0x10000, perms, false);
+
+    // A single view cannot replace two placeholders. Split the reservation inside the
+    // requested range without changing the arena's records.
+    REQUIRE(VirtualFreeEx(GetCurrentProcess(), base + 0x20000, 0x10000,
+                          MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER));
+    memory.Map(0x10000, 0x10000, 0x20000, perms, false);
+    CHECK_FALSE(Mapped(memory, 0x10000));
+    CHECK(memory.MappedViews(0x10000, 0x20000).empty());
+    memory.Map(0x10000, 0x10000, 0x20000, perms, false);
+    CHECK(Mapped(memory, 0x10000));
+    CHECK(Mapped(memory, 0x80000));
+}
+
+TEST_CASE("A failed Windows map can retry across a whole fragmented gap",
+          "[host_memory_failure]") {
+    Common::HostMemory memory{0x40000, 0x400000};
+    auto* const base = memory.VirtualBasePointer();
+    REQUIRE(base != nullptr);
+    constexpr auto perms = Common::MemoryPermission::ReadWrite;
+    memory.Map(0x10000, 0, 0x10000, perms, false);
+    memory.Map(0x40000, 0x30000, 0x10000, perms, false);
+
+    // The arena sees one free gap between the two views. Windows sees two placeholders.
+    REQUIRE(VirtualFreeEx(GetCurrentProcess(), base + 0x20000, 0x10000,
+                          MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER));
+    {
+        const Common::HostMemory::MappingRestore restoring{memory};
+        CHECK_THROWS_AS(memory.Map(0x20000, 0x10000, 0x20000, perms, false), std::runtime_error);
+    }
+    REQUIRE(failures > 0);
+    REQUIRE_FALSE(Mapped(memory, 0x20000));
+    memory.Map(0x20000, 0x10000, 0x20000, perms, false);
+    CHECK(Mapped(memory, 0x20000));
+    CHECK(Mapped(memory, 0x30000));
+}
+
+TEST_CASE("A failed partial unmap stops a Windows restore before remapping either end",
+          "[host_memory_failure]") {
+    Common::HostMemory memory{0x40000, 0x400000};
+    REQUIRE(memory.VirtualBasePointer() != nullptr);
+    constexpr size_t offset = 0x20000;
+    constexpr size_t size = 0x30000;
+    memory.Map(offset, 0, size, Common::MemoryPermission::ReadWrite, false);
+    REQUIRE(Mapped(memory, offset));
+
+    // Replace the view with committed private pages. Both ends still have protections
+    // to query, but UnmapViewOfFile2 must fail because these pages are no longer a view.
+    Common::DynamicLibrary library{"Kernelbase"};
+    BOOL(WINAPI * unmap)(HANDLE, PVOID, ULONG){};
+    PVOID(WINAPI * allocate)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG){};
+    REQUIRE(library.GetSymbol("UnmapViewOfFile2", &unmap));
+    REQUIRE(library.GetSymbol("VirtualAlloc2", &allocate));
+    auto* const base = memory.VirtualBasePointer() + offset;
+    REQUIRE(unmap(GetCurrentProcess(), base, MEM_PRESERVE_PLACEHOLDER));
+    REQUIRE(allocate(GetCurrentProcess(), base, size,
+                     MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr,
+                     0) == base);
+    {
+        const Common::HostMemory::MappingRestore restoring{memory};
+        try {
+            memory.Unmap(offset + 0x10000, 0x10000, false);
+            FAIL("The failed unmap did not stop the restore");
+        } catch (const std::runtime_error& error) {
+            CHECK(std::string_view{error.what()}.find("Windows error") != std::string_view::npos);
+        }
+    }
+    CHECK(VirtualFree(base, 0, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER));
 }
 #endif
 

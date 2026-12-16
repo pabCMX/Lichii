@@ -20,6 +20,8 @@
 #include "common/common_types.h"
 #include "queries_prefix_scan_sum_checked_spv.h"
 #include "queries_prefix_scan_sum_nosubgroups_checked_spv.h"
+#include "video_core/query_cache/bank_base.h"
+#include "video_core/query_cache/query_base.h"
 #include "video_core/query_cache/samples_query_resolve.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
@@ -365,6 +367,43 @@ TEMPLATE_TEST_CASE_SIG("Query prefix scans stay in the scanned slots and match a
         std::memcpy(&out_of_range, buffers.out_of_range.Mapped().data(), sizeof(u32));
         CHECK(out_of_range == 0);
     }
+}
+
+TEST_CASE("A save resolves only the samples since the last reset", "[query_cache][savestate]") {
+    struct Bank : VideoCommon::BankBase {
+        Bank() : BankBase{3} {}
+        void Sync(size_t start, size_t count, u64 tick) {
+            REQUIRE(tick == 7);
+            std::copy_n(values.begin() + start, count, results.begin() + start);
+        }
+        const auto& GetResults() const {
+            return results;
+        }
+        size_t next_bank{};
+        std::array<u64, 3> values{};
+        std::array<u64, 3> results{};
+    };
+    VideoCommon::BankPool<Bank> pool;
+    const auto add = [](auto& banks, size_t) { banks.emplace_back(); };
+    const auto first = pool.ReserveBank(add);
+    const auto second = pool.ReserveBank(add);
+    pool.GetBank(first).values = {99, 2, 3};
+    pool.GetBank(first).next_bank = second + 1;
+    pool.GetBank(second).values = {7, 88, 99};
+    VideoCommon::HostQueryBase live;
+    live.start_bank_id = static_cast<u32>(first);
+    live.start_slot = 1;
+    live.size_banks = 2;
+    live.size_slots = 3;
+    constexpr u64 carry = 0xFFFFFFFE;
+    constexpr std::array<size_t, 1> reset{0};
+    const auto resolve = [&](const VideoCommon::HostQueryBase* query, std::span<const size_t> resets) {
+        return VideoCommon::ResolveSamplesWindow(pool, query, 7, carry, true, resets);
+    };
+    CHECK(resolve(&live, {}) == carry + 12);
+    CHECK(resolve(nullptr, {}) == carry);
+    CHECK(resolve(&live, reset) == 12);
+    CHECK_FALSE(resolve(nullptr, reset));
 }
 
 TEST_CASE("Query resolve covers the live tail without adding a report",

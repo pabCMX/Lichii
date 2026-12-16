@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <cstddef>
+
 #include <functional>
 
 #include "core/hle/kernel/k_readable_event.h"
@@ -37,6 +39,10 @@ public:
 
     KProcess* GetOwner() const override {
         return m_owner;
+    }
+
+    static constexpr bool IsWaitObjectOffset(size_t offset) {
+        return offset == offsetof(KEvent, m_readable_event);
     }
 
     KReadableEvent& GetReadableEvent() {

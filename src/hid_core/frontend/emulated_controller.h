@@ -230,6 +230,17 @@ public:
      */
     void SetSupportedNpadStyleTag(NpadStyleTag supported_styles);
 
+    auto ConfiguredStyle() const {
+        return std::pair{original_npad_type.load(), configured_connected.load()};
+    }
+
+    /// A load already put the input samples and style events back. Do not signal a reconnect.
+    void RestoreStyle(NpadStyleTag styles, NpadStyleIndex type, bool connected) {
+        supported_style_tag.store(styles.raw, std::memory_order_relaxed);
+        npad_type = type;
+        is_connected = connected;
+    }
+
     /**
      * Sets the connected status to true
      * @param use_temporary_value If true tmp_npad_type will be used
@@ -617,7 +628,7 @@ private:
     NpadButton GetTurboButtonMask() const;
 
     const NpadIdType npad_id_type;
-    NpadStyleTag supported_style_tag{NpadStyleSet::All};
+    std::atomic<NpadStyleSet> supported_style_tag{NpadStyleSet::All};
     f32 motion_sensitivity{Core::HID::MotionInput::IsAtRestStandard};
     u32 turbo_button_state{0};
     std::size_t nfc_handles{0};
@@ -629,6 +640,7 @@ private:
     // Atomically synched values
     std::atomic<HID::NpadStyleIndex> npad_type{HID::NpadStyleIndex::None};
     std::atomic<HID::NpadStyleIndex> original_npad_type{HID::NpadStyleIndex::None};
+    std::atomic<bool> configured_connected{false};
     // Temporary values to avoid doing changes while the controller is in configuring mode
     std::atomic<HID::NpadStyleIndex> tmp_npad_type{HID::NpadStyleIndex::None};
     std::atomic<bool> tmp_is_connected{false};

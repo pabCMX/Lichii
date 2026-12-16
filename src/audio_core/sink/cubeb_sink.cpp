@@ -19,6 +19,24 @@
 #endif
 
 namespace AudioCore::Sink {
+#ifdef _WIN32
+namespace {
+// A load can create and release a stream on different threads. Each thread
+// must balance its own COM initialization.
+void InitializeStreamThread() {
+    struct Apartment {
+        HRESULT result{CoInitializeEx(nullptr, COINIT_MULTITHREADED)};
+        ~Apartment() {
+            if (SUCCEEDED(result)) {
+                CoUninitialize();
+            }
+        }
+    };
+    thread_local Apartment apartment;
+}
+} // namespace
+#endif
+
 /**
  * Cubeb sink stream, responsible for sinking samples to hardware.
  */
@@ -42,7 +60,7 @@ public:
                     StreamType type_, Core::System& system_)
         : SinkStream(system_, type_), ctx{ctx_} {
 #ifdef _WIN32
-        com_init_result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        InitializeStreamThread();
 #endif
         name = name_;
         device_channels = device_channels_;
@@ -111,12 +129,6 @@ public:
         if (ctx) {
             Finalize();
         }
-
-#ifdef _WIN32
-        if (SUCCEEDED(com_init_result)) {
-            CoUninitialize();
-        }
-#endif
     }
 
     /**
@@ -126,6 +138,9 @@ public:
         if (!stream_backend) {
             return;
         }
+#ifdef _WIN32
+        InitializeStreamThread();
+#endif
         Stop();
         cubeb_stream_destroy(stream_backend);
         stream_backend = nullptr;
@@ -221,10 +236,6 @@ private:
     cubeb* ctx{};
     /// Cubeb stream backend
     cubeb_stream* stream_backend{};
-#ifdef _WIN32
-    /// Result of this stream's COM initialization, balanced only when it succeeded
-    HRESULT com_init_result{};
-#endif
 };
 
 /// Resolve enabled input and output devices independently, using defaults when unspecified.

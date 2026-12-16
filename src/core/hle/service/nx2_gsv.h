@@ -1698,8 +1698,8 @@ public:
                          m_gpu_only_bytes, m_gpu_only_peak, m_reserve_wanted, m_reserve_exhausted,
                          m_deferred_blocks, m_deferred_count, m_gpu_only_ranges, m_gpu_only_tiles,
                          m_gpu_only_memory, m_shared_memory, m_shared_regions, m_gpu_only_tile_max,
-                         m_gpu_only_tile_bytes, m_events, m_memory, m_next_memory_handle,
-                         m_devices);
+                         m_gpu_only_tile_bytes, m_memory, m_next_memory_handle, m_devices);
+            capture.OwnedEvents(m_events);
         }
         capture.Atomic(m_alias_hint);
 

@@ -4,6 +4,8 @@
 #pragma once
 
 #include <filesystem>
+#include <functional>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -46,12 +48,21 @@ struct KernelImageFile {
     /// For the report, in ms: the read of the file, the unpack of its blocks, the parse of the
     /// layout.
     nlohmann::json step_ms;
+
+    /// Empty when this boot can use the saved build and game.
+    [[nodiscard]] std::string CheckIdentity(const System& system) const;
 };
 
 /// The file at `path`, or no answer with the reason in `error`: no file, a file of another
 /// version, or a damaged one.
 [[nodiscard]] std::optional<KernelImageFile> ReadKernelImage(const std::filesystem::path& path,
                                                              std::string& error);
+
+using ThreadRebuilder = std::function<void(const nlohmann::json& wait_lists)>;
+/// Resources of one load. Pass the same object to the check and the load of the same file.
+struct PreparedHostState {
+    std::map<size_t, std::function<void()>> steps;
+};
 
 /// Puts the kernel of a file of SaveKernelImageAtStop into this machine: the slab heaps and
 /// each entry of the host state list, with every pointer moved to its place in this process.
@@ -70,9 +81,7 @@ struct KernelImageFile {
 ///   the load refuse.
 ///
 /// The machine must be of the file's build, with its slab heaps at the file's places, and
-/// stopped or with no running thread. This is the kernel's own part of a load: no thread of
-/// the game gets its host stack (RebuildThreadsAfterLoad does that, with the report's
-/// "wait_lists"), no process the content of its host page table, no service its objects.
+/// stopped or with no running thread. A full load applies the host map inside rebuild.
 ///
 /// The scheduled core timing events: a type that the list names (HostCapture::Timer) gets the
 /// file's events. Every other event of this machine stays (SetLoadedTimers). `guest_time_ns`
@@ -82,9 +91,9 @@ struct KernelImageFile {
 /// indicates that the machine can no longer run.
 ///
 /// `memory_image`, when given, locks the memory image of the saving boot's guest memory
-/// (Common::SaveState::WriteMemoryImage with GuestMemoryRanges). It goes into guest memory as
-/// it is, before the slab heaps. Guest memory outside the heaps must contain no pointers
-/// to the saving process. The load checks both images before making any changes.
+/// (Common::SaveState::WriteMemoryImage with GuestMemoryRanges). The kernel image supplies the
+/// fixed slab region. Guest memory outside the heaps must contain no pointers to the saving
+/// process. The load checks both images before making any changes.
 ///
 /// With `check_only` the call ends after the checks: it changes nothing and returns
 /// {"checked": true}, or the error. A caller that must change other things first (the GPU
@@ -92,11 +101,15 @@ struct KernelImageFile {
 ///
 /// `progress`, when given, moves with the memory image's restore.
 ///
+/// For a full restore, rebuild installs the stacks and waits after the kernel roots
+/// are ready. If it throws before publishing them, the live lists and slabs go back.
+///
 /// The report has "step_ms": where the time of the call went.
 [[nodiscard]] nlohmann::json LoadKernelImageAtStop(
     System& system, const KernelImageFile& file, s64 guest_time_ns,
     Common::SaveState::MemoryStoreLock* memory_image = nullptr, bool check_only = false,
-    Common::SaveState::Progress* progress = nullptr);
+    Common::SaveState::Progress* progress = nullptr, const ThreadRebuilder& rebuild = {},
+    PreparedHostState* prepared = nullptr);
 /// The same with the file at `path`.
 [[nodiscard]] nlohmann::json LoadKernelImageAtStop(System& system,
                                                    const std::filesystem::path& path,
@@ -108,13 +121,21 @@ struct KernelImageFile {
 /// has as "host_map", for a caller that needs it before the load. Or an object with "error".
 [[nodiscard]] nlohmann::json ReadKernelImageHostMap(const KernelImageFile& file);
 
-/// The process address ranges of the game where ApplyLoadedHostMap with these arguments
-/// changes the host page table, in address order with no overlap. It is what
-/// VideoCore::SaveState::PlanMapRestore takes as `host_changed`. No answer when the file's map
-/// is not usable. Nothing is changed.
-[[nodiscard]] std::optional<std::vector<Common::SaveState::MapRun>> LoadedHostMapChanges(
-    System& system, std::span<const Common::SaveState::MapRun> own,
-    const nlohmann::json& file_map);
+struct HostMapRestore {
+    std::vector<Common::SaveState::MapRun> saved;
+    Common::SaveState::MapChange change;
+    /// The address ranges that the GPU must map again, in order without overlap.
+    std::vector<Common::SaveState::MapRun> changed;
+};
+
+/// Prepare the CPU map before any mutation. No answer if the file's map is not usable.
+[[nodiscard]] std::optional<HostMapRestore> PlanHostMapRestore(
+    System& system, std::span<const Common::SaveState::MapRun> own, const nlohmann::json& file_map);
+
+/// Apply the map inside the kernel rollback window. Restore the live translations
+/// if the map or the thread rebuild fails before the new stacks are published.
+void CommitHostMap(System& system, std::span<const Common::SaveState::MapRun> own,
+                   HostMapRestore& plan, const std::function<void()>& rebuild);
 
 /// The host page table of the game after a load from another boot. The kernel's records of
 /// the game's memory map come with the kernel image. The page table entries and the fastmem

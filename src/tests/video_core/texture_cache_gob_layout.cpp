@@ -5,12 +5,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <future>
 #include <latch>
 #include <limits>
 #include <memory>
 #include <new>
-#include <stdexcept>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -84,7 +85,7 @@ struct TestImage;
 
 struct TestRuntime {
     TestAsyncBuffer DownloadStagingBuffer(size_t size, bool deferred = false) {
-        REQUIRE(deferred);
+        REQUIRE((deferred || immediate_staging));
         ++downloads;
         if (separate_downloads) {
             // Several held at once (the collector's write-back batch): one buffer each, as many
@@ -220,8 +221,22 @@ struct TestImage : VideoCommon::ImageBase {
     TestImage(TestImage&&) = default;
     TestImage& operator=(TestImage&&) = default;
     void DownloadMemory(const TestAsyncBuffer& map,
-                        std::span<const VideoCommon::BufferImageCopy>) {
+                        std::span<const VideoCommon::BufferImageCopy> copies) {
         auto dest = map.mapped_span.subspan(map.offset);
+        if (info.resources.layers > 1) {
+            const auto levels = VideoCommon::FullDownloadCopies(info);
+            for (const auto& copy : copies) {
+                const auto& layers = copy.image_subresource;
+                const auto& level = levels[layers.base_level];
+                const size_t first = level.buffer_offset +
+                                     level.buffer_size / info.resources.layers * layers.base_layer;
+                REQUIRE(first + copy.buffer_size <= gpu_bytes.size());
+                REQUIRE(copy.buffer_offset + copy.buffer_size <= dest.size());
+                std::copy_n(gpu_bytes.begin() + first, copy.buffer_size,
+                            dest.begin() + copy.buffer_offset);
+            }
+            return;
+        }
         REQUIRE(dest.size() >= gpu_bytes.size());
         std::ranges::copy(gpu_bytes, dest.begin());
     }
@@ -416,8 +431,10 @@ struct TextureCacheTestAccess {
         cache.ForEachSparseSegment(image, std::forward<F>(func));
     }
     template <class C>
-    static ImageId Insert(C& cache, const ImageInfo& info, GPUVAddr gpu_addr, DAddr cpu_addr) {
+    static ImageId Insert(C& cache, const ImageInfo& info, GPUVAddr gpu_addr, DAddr cpu_addr,
+                          ImageFlagBits flags = {}) {
         const auto id = cache.slot_images.insert(cache.runtime, info, gpu_addr, cpu_addr);
+        cache.slot_images[id].flags |= flags;
         cache.RegisterImage(id);
         return id;
     }
@@ -443,6 +460,11 @@ struct TextureCacheTestAccess {
         image.flags &= ~ImageFlagBits::CpuModified;
         cache.MarkModification(image);
     }
+    template <class C>
+    static void LandByte(C& cache, DAddr address, u64 tick) {
+        cache.overlap_writeback_ranges[address >> C::OverlapPageBits].push_back(
+            {address, address + 1, tick, false});
+    }
     /// The images registered over [addr, addr + size).
     template <class C>
     static size_t ImagesIn(C& cache, DAddr addr, size_t size) {
@@ -462,6 +484,16 @@ struct TextureCacheTestAccess {
     template <class C>
     static void PollWritebacks(C& cache) {
         cache.FinishAsyncOverlapDownloads(false);
+    }
+    template <class C>
+    static void QueueNewerAlias(C& cache, GPUVAddr alias, u8 value) {
+        auto copy = cache.async_overlap_downloads.front();
+        copy.gpu_addr = alias;
+        ++copy.tick;
+        copy.map = cache.runtime.DownloadStagingBuffer(copy.map.mapped_span.size(), true);
+        std::ranges::fill(copy.map.mapped_span, value);
+        cache.device_memory.UpdatePagesCachedCount(copy.cpu_addr, copy.size, 1);
+        cache.async_overlap_downloads.push_back(std::move(copy));
     }
     template <class C>
     static const ImageInfo& Info(C& cache, ImageId id) {
@@ -567,8 +599,21 @@ struct TextureCacheTestAccess {
         cache.UpdateRenderTargets(true, 1);
     }
     template <class C>
+    static void MarkLayers(C& cache, ImageId id, DAddr addr, size_t size) {
+        cache.MarkLayersWritten(cache.slot_images[id], addr, size);
+    }
+    template <class C>
     static void Track(C& cache, ImageId id) {
         cache.TrackImage(cache.slot_images[id], id);
+    }
+    template <class C>
+    static void QueueBufferDownload(C& cache, GPUVAddr address, u8 value) {
+        const auto id = cache.slot_buffer_downloads.insert(
+            typename C::BufferDownload{address, 0x1000, *cache.gpu_memory->GpuToCpuAddress(address)});
+        auto map = cache.runtime.DownloadStagingBuffer(0x1000, true);
+        std::ranges::fill(map.mapped_span, value);
+        cache.uncommitted_async_buffers.push_back(map);
+        cache.uncommitted_downloads.push_back({.is_swizzle = false, .object_id = id});
     }
     template <class C>
     static void QueueDownload(C& cache, ImageId id) {
@@ -869,6 +914,297 @@ TEST_CASE("A plain texture array uploads only the layers that are dirty",
     CHECK(uploads_by_layer(image));
 }
 
+TEST_CASE("A save writes split images through their original address space",
+          "[texture_cache][savestate]") {
+    using namespace VideoCommon;
+    const bool sparse = GENERATE(false, true);
+    CAPTURE(sparse);
+    Fixture f;
+    constexpr GPUVAddr gpu = 0x100000;
+    f.memory->Unmap(gpu, 0x10000);
+    f.memory->Map(gpu, 0x10000, 0x2000, Tegra::PTEKind::PITCH, false);
+    f.memory->Map(gpu + 0x2000, 0x20000, 0x2000, Tegra::PTEKind::PITCH, false);
+    auto info = MakeInfo();
+    info.is_sparse = sparse;
+    f.runtime.allow_cpu_uploads = true;
+    bool retry = false;
+    const auto id = Access::FindOrInsert(*f.cache, info, gpu, retry);
+    REQUIRE(id);
+    auto& image = Access::Image(*f.cache, id);
+    REQUIRE(True(image.flags & ImageFlagBits::NonContiguous));
+    REQUIRE(True(image.flags & ImageFlagBits::Sparse) == sparse);
+    Access::WriteGpu(*f.cache, id, std::vector<u8>(image.unswizzled_size_bytes, 0xAC));
+    f.runtime.allow_finish = true;
+    f.runtime.immediate_staging = true;
+    SECTION("Both segments still match") {
+        CHECK(f.cache->CanTickForState());
+        CHECK(f.cache->FlushGuestImages().images == 1);
+        CHECK(f.bytes[0] == 0xAC);
+        CHECK(f.bytes[0x10000] == 0xAC);
+    }
+    SECTION("The cache received a remap notification") {
+        image.flags |= ImageFlagBits::Remapped;
+        CHECK_FALSE(f.cache->CanTickForState());
+        CHECK(f.cache->FlushGuestImages().kept_images == 0);
+        CHECK(f.runtime.downloads == 0);
+    }
+    if (sparse) {
+        SECTION("The original device page holds writes until its backing arrives") {
+            f.memory->Map(gpu + 0x2000, 0x30000, 0x2000, Tegra::PTEKind::PITCH, false);
+            f.device.Unmap(0x20000, 0x2000);
+            f.device.KeepWrites(0x20000, 0x2000);
+            REQUIRE(f.cache->FlushGuestImages().images == 1);
+            u8 value{};
+            REQUIRE(f.device.ReadKept(0x20000, &value, 1));
+            CHECK(value == 0xAC);
+            f.device.Map(0x20000, 0x20000, 0x2000, f.asid);
+            CHECK(f.bytes[0x10000] == 0xAC);
+            CHECK(f.bytes[0x20000] == 0);
+        }
+        SECTION("The next save preserves a newer alias") {
+            f.memory->Map(gpu + 0x2000, 0x30000, 0x2000, Tegra::PTEKind::PITCH, false);
+            constexpr GPUVAddr alias = 0x110000;
+            f.memory->Map(alias, 0x40000, 0x2000, Tegra::PTEKind::PITCH, false);
+            f.memory->Map(alias + 0x2000, 0x20000, 0x2000, Tegra::PTEKind::PITCH, false);
+            f.runtime.separate_downloads = true;
+            const auto bytes = image.unswizzled_size_bytes;
+            const auto newer = Access::Insert(*f.cache, info, alias, 0x40000,
+                                              ImageFlagBits::Sparse | ImageFlagBits::NonContiguous);
+            Access::WriteGpu(*f.cache, newer, std::vector<u8>(bytes, 0x76));
+            REQUIRE(f.cache->FlushGuestImages().images == 2);
+            REQUIRE(f.bytes[0x10000] == 0x76);
+            CHECK(f.cache->FlushGuestImages().images == 0);
+            CHECK(f.bytes[0x10000] == 0x76);
+        }
+        SECTION("The second registered segment now points elsewhere") {
+            f.memory->Map(gpu + 0x2000, 0x30000, 0x2000, Tegra::PTEKind::PITCH, false);
+            image.info.native_tiling = false;
+            const std::array marks{std::pair<DAddr, u64>{0x20000, 0x2000}};
+            f.cache->RestoreNativeOrderRuns(marks);
+            f.bytes[0x10001] = 0x76;
+            Access::LandByte(*f.cache, 0x20001, image.modification_tick + 1);
+            CHECK_FALSE(f.cache->CanTickForState());
+            CHECK(f.cache->FlushGuestImages().kept_images == 0);
+            CHECK(f.runtime.downloads == 1);
+            CHECK(f.bytes[0] == 0xAC);
+            CHECK(f.bytes[0x10000] == 0xAC);
+            CHECK(f.bytes[0x10001] == 0x76);
+            const auto runs = f.cache->NativeOrderRuns();
+            REQUIRE(runs.size() == 1);
+            CHECK(runs.front().first == 0x20001);
+            CHECK(runs.front().second == 1);
+            f.cache->RestoreNativeOrderRuns({});
+            CHECK(f.bytes[0x20000] == 0);
+        }
+    }
+}
+
+TEST_CASE("An unbacked sparse tile cannot use the CPU layer fallback", "[texture_cache][savestate]") {
+    using namespace VideoCommon;
+    Fixture f;
+    auto info = MakeInfo();
+    info.size = {32, 8, 1};
+    const auto id = Access::Insert(*f.cache, info, 0x100000, 0x10000);
+    auto& image = Access::Image(*f.cache, id);
+    image.flags |= ImageFlagBits::SparseTiles | ImageFlagBits::Unbacked;
+    Access::WriteGpu(*f.cache, id, std::vector<u8>(image.unswizzled_size_bytes, 0xAC));
+    f.bytes[0] = 0x53;
+    f.cache->WriteMemory(0x10000, 1);
+    REQUIRE_FALSE(image.dirty_ranges.empty());
+    CHECK(f.cache->FlushGuestImages().kept_images == 1);
+    CHECK(f.bytes[0] == 0x53);
+    CHECK(True(image.flags & ImageFlagBits::GpuModified));
+}
+
+TEST_CASE("Registered image writes leave layout marks in row padding alone",
+          "[texture_cache][savestate]") {
+    using namespace VideoCommon;
+    Fixture f;
+    auto info = MakeInfo();
+    info.type = ImageType::Linear;
+    info.size = {4, 2, 1};
+    info.pitch = 32;
+    const std::array views{ImageMapView{0x100000, 0x10000, 64, ImageId{}}};
+    Common::ScratchBuffer<u8> scratch;
+    const std::vector<u8> data(64, 0xAC);
+    const auto written = SwizzleImageRanges(f.device, 0x100000, info, FullDownloadCopies(info),
+                                            data, scratch, views);
+    const std::vector<std::pair<DAddr, DAddr>> expected{{0x10000, 0x10010}, {0x10020, 0x10030}};
+    CHECK(written == expected);
+    CHECK(f.bytes[16] == 0);
+    CHECK(f.bytes[32] == 0xAC);
+}
+
+TEST_CASE("A save keeps CPU layers and writes the other layers from the GPU",
+          "[texture_cache][savestate]") {
+    using namespace VideoCommon;
+    Fixture f;
+    auto info = MakeInfo();
+    info.resources = {2, 4};
+    const u32 padding = GENERATE(0U, 256U);
+    info.layer_stride = CalculateLayerStride(info) + padding;
+    f.memory->Map(0x110000, 0x20000, 0x10000, Tegra::PTEKind::PITCH, true);
+    const auto id = Access::Insert(*f.cache, info, 0x100000, 0x10000);
+    auto& image = Access::Image(*f.cache, id);
+    Access::WriteGpu(*f.cache, id, std::vector<u8>(image.unswizzled_size_bytes, 0xAC));
+    std::memset(f.bytes + info.layer_stride, 0x53, info.layer_stride);
+    Access::MarkLayers(*f.cache, id, 0x10000 + info.layer_stride, info.layer_stride);
+    f.runtime.allow_finish = true;
+    f.runtime.immediate_staging = true;
+    SECTION("A frame already queued at a stop cannot collect the mixed array") {
+        f.cache->BeginStateBoundary();
+        CHECK_FALSE(f.cache->CanTickForState());
+        Access::CollectOutOfMemory(*f.cache);
+        REQUIRE(Access::ImagesIn(*f.cache, 0x10000, 1) == 1);
+        CHECK(f.cache->FlushGuestImages().images == 1);
+        f.cache->EndStateBoundary();
+    }
+    SECTION("A CPU write supersedes an unstaged whole-image request") {
+        Access::QueueDownload(*f.cache, id);
+        REQUIRE(f.cache->CanDrainImageFences());
+        CHECK(f.cache->ImageFencesDrained());
+        CHECK(f.cache->FlushGuestImages().images == 1);
+    }
+    SECTION("A compact array with a nonzero host mip offset has no full download path") {
+        image.host_level_offset = 1;
+        image.flags |= ImageFlagBits::CompactLayers | ImageFlagBits::TrimmedLevels;
+        const auto stats = f.cache->FlushGuestImages();
+        CHECK(stats.kept_images == 1);
+        CHECK(f.runtime.downloads == 0);
+        CHECK(f.bytes[info.layer_stride] == 0x53);
+        CHECK(True(image.flags & ImageFlagBits::GpuModified));
+        return;
+    }
+    SECTION("With a full mip chain the layer indices still match") {
+        image.flags |= ImageFlagBits::CompactLayers;
+        CHECK(f.cache->FlushGuestImages().images == 1);
+    }
+    SECTION("All CPU layers need no download") {
+        Access::MarkLayers(*f.cache, id, image.cpu_addr, image.guest_size_bytes);
+        const auto stats = f.cache->FlushGuestImages();
+        CHECK(stats.images == 0);
+        CHECK(stats.kept_images == 0);
+        CHECK(f.runtime.downloads == 0);
+        return;
+    }
+    SECTION("Two runs of GPU layers share one staging buffer") {
+        CHECK(f.cache->FlushGuestImages().images == 1);
+        CHECK(f.runtime.staging.size() == 3 * image.unswizzled_size_bytes / 4);
+    }
+    CHECK(f.bytes[0] == 0xAC);
+    CHECK(f.bytes[info.layer_stride] == 0x53);
+    CHECK(f.bytes[2 * info.layer_stride] == 0xAC);
+    if (padding) {
+        CHECK(f.bytes[3 * info.layer_stride - padding] == 0);
+    }
+    CHECK(f.bytes[3 * info.layer_stride + CalculateMipLevelOffsets(info)[1]] == 0xAC);
+    CHECK(True(image.flags & ImageFlagBits::CpuModified));
+    CHECK(image.dirty_layers == std::vector<u64>{2});
+}
+
+TEST_CASE("A stop accepts a pending image before and after staging", "[texture_cache][savestate]") {
+    Fixture f;
+    auto& cache = *f.cache;
+    const auto id = Access::Insert(cache, MakeInfo(), 0x100000, 0x10000);
+    auto& image = Access::Image(cache, id);
+    Access::WriteGpu(cache, id, std::vector<u8>(image.unswizzled_size_bytes, 0xAC));
+    f.runtime.separate_downloads = true;
+    f.runtime.max_reserved = 1;
+    Access::QueueDownload(cache, id);
+    cache.BeginStateBoundary();
+    REQUIRE(cache.CanDrainImageFences());
+    cache.CommitAsyncFlushes();
+    REQUIRE(cache.CanDrainImageFences());
+    CHECK_FALSE(cache.ImageFencesDrained());
+    cache.PopAsyncFlushes();
+    CHECK(cache.ImageFencesDrained());
+    CHECK(f.bytes[0] == 0xAC);
+    cache.EndStateBoundary();
+}
+
+TEST_CASE("A stop rejects an image staged before a CPU refresh", "[texture_cache][savestate]") {
+    Fixture f;
+    auto& cache = *f.cache;
+    auto info = MakeInfo();
+    info.resources.layers = 2;
+    info.layer_stride = VideoCommon::CalculateLayerStride(info);
+    const auto id = Access::Insert(cache, info, 0x100000, 0x10000);
+    auto& image = Access::Image(cache, id);
+    Access::WriteGpu(cache, id, std::vector<u8>(image.unswizzled_size_bytes, 0xAC));
+    f.runtime.separate_downloads = true;
+    f.runtime.max_reserved = 1;
+    f.runtime.allow_cpu_uploads = true;
+    Access::QueueDownload(cache, id);
+    cache.CommitAsyncFlushes();
+    std::memset(f.bytes + info.layer_stride, 0x53, info.layer_stride);
+    Access::MarkLayers(cache, id, image.cpu_addr + info.layer_stride, info.layer_stride);
+    Access::RefreshContents(cache, id);
+    REQUIRE_FALSE(True(image.flags & VideoCommon::ImageFlagBits::CpuModified));
+    cache.BeginStateBoundary();
+    CHECK_FALSE(cache.CanDrainImageFences());
+    cache.EndStateBoundary();
+    CHECK(f.bytes[info.layer_stride] == 0x53);
+}
+
+TEST_CASE("A stop drains each queued DMA with its own fence in submission order",
+          "[texture_cache][savestate]") {
+    Fixture f;
+    auto& cache = *f.cache;
+    f.runtime.separate_downloads = true;
+    f.runtime.max_reserved = 2;
+    Access::QueueBufferDownload(cache, 0x100000, 0xAC);
+    const bool submitted = GENERATE(false, true);
+    if (submitted) {
+        cache.CommitAsyncFlushes();
+    }
+    cache.BeginStateBoundary();
+    CHECK(cache.CanDrainImageFences());
+    CHECK_FALSE(cache.ImageFencesDrained());
+    f.memory->Map(0x100000, 0x20000, 0x10000, Tegra::PTEKind::PITCH, true);
+    CHECK_FALSE(cache.CanDrainImageFences());
+    f.memory->Map(0x100000, 0x10000, 0x10000, Tegra::PTEKind::PITCH, true);
+    CHECK(cache.CanDrainImageFences());
+    cache.EndStateBoundary();
+    CHECK(f.bytes[0] == 0);
+    CHECK(f.bytes[0x10000] == 0);
+
+    if (!submitted) {
+        cache.CommitAsyncFlushes();
+    }
+    f.memory->Map(0x110000, 0x10000, 0x10000, Tegra::PTEKind::PITCH, true);
+    Access::QueueBufferDownload(cache, 0x110000, 0xBD);
+    cache.CommitAsyncFlushes();
+    cache.BeginStateBoundary();
+    cache.PopAsyncFlushes();
+    CHECK(f.bytes[0] == 0xAC);
+    cache.PopAsyncFlushes();
+    CHECK(f.bytes[0] == 0xBD);
+    CHECK(cache.ImageFencesDrained());
+    cache.EndStateBoundary();
+    CHECK(f.bytes[0] == 0xBD);
+    CHECK(f.bytes[0x10000] == 0);
+}
+
+TEST_CASE("A failed save download leaves the image dirty for the next save",
+          "[texture_cache][savestate]") {
+    Fixture f;
+    auto& cache = *f.cache;
+    const auto id = Access::Insert(cache, MakeInfo(), 0x100000, 0x10000);
+    auto& image = Access::Image(cache, id);
+    Access::WriteGpu(cache, id, std::vector<u8>(image.unswizzled_size_bytes, 0xA5));
+    f.runtime.allow_finish = true;
+    f.runtime.immediate_staging = true;
+    f.runtime.separate_downloads = true;
+    f.runtime.max_reserved = 0;
+    REQUIRE_THROWS_AS(cache.FlushGuestImages(), std::runtime_error);
+    CHECK(True(image.flags & VideoCommon::ImageFlagBits::GpuModified));
+    CHECK(f.bytes[0] == 0);
+    f.runtime.max_reserved = 1;
+    CHECK(cache.FlushGuestImages().images == 1);
+    CHECK_FALSE(True(image.flags & VideoCommon::ImageFlagBits::GpuModified));
+    CHECK(f.bytes[0] == 0xA5);
+}
+
 TEST_CASE("A load retires an image over a hole filled by the fence drain",
           "[texture_cache][savestate]") {
     Tests::WithLoadGpu([](Tests::LoadGpu& load) {
@@ -1128,6 +1464,68 @@ TEST_CASE("Hinted BC7 lookup waits for GPU-written native overlap bytes",
     std::vector<u8> written(CalculateUnswizzledSizeBytes(native));
     written[16] = 0x5a;
     Access::WriteGpu(*f.cache, target, std::move(written));
+
+    SECTION("A queue landing at a save backs a sparse device page") {
+        f.device.Unmap(cpu_addr, 0x1000);
+        Tegra::Nx2SetSparseBacking([&](u64, u64, const u8*) {
+            if (!f.device.GetPointer<u8>(cpu_addr)) {
+                f.device.Map(cpu_addr, cpu_addr, 0x1000, f.asid);
+            }
+        });
+        SCOPE_EXIT {
+            Tegra::Nx2SetSparseBacking({});
+        };
+        Tegra::Nx2AddSparseSpan(gpu_addr, 0x1000);
+        REQUIRE_FALSE(Access::Find(*f.cache, gob, gpu_addr));
+        Access::Delete(*f.cache, target);
+        f.runtime.completed_tick = 1;
+        REQUIRE(f.cache->CanTickForState());
+        CHECK(f.cache->FlushGuestImages().kept_images == 0);
+        CHECK(f.bytes[0x40] == 0x5a);
+    }
+
+    SECTION("A newer alias cannot land ahead of a held writeback") {
+        f.runtime.separate_downloads = true;
+        REQUIRE_FALSE(Access::Find(*f.cache, gob, gpu_addr));
+        f.memory->Map(0x110000, cpu_addr, 0x10000, Tegra::PTEKind::PITCH, true);
+        Access::QueueNewerAlias(*f.cache, 0x110000, 0xBD);
+        f.memory->Map(gpu_addr, 0x20000, 0x10000, Tegra::PTEKind::PITCH, true);
+        f.runtime.completed_tick = 1;
+        f.cache->BeginStateBoundary();
+        Access::PollWritebacks(*f.cache);
+        f.cache->EndStateBoundary();
+        CHECK(f.bytes[0x40] == 0);
+        f.memory->Map(gpu_addr, cpu_addr, 0x10000, Tegra::PTEKind::PITCH, true);
+        Access::PollWritebacks(*f.cache);
+        CHECK(f.bytes[0x40] == 0xBD);
+        CHECK(f.bytes[0x10040] == 0);
+        CHECK(f.runtime.reserved_downloads == 0);
+    }
+
+    SECTION("A queued copy keeps its device destination after a direct GPU remap") {
+        REQUIRE_FALSE(Access::Find(*f.cache, gob, gpu_addr));
+        REQUIRE(f.runtime.downloads == 1);
+        Access::Delete(*f.cache, target);
+        f.memory->Map(gpu_addr, 0x20000, 0x10000, Tegra::PTEKind::PITCH, true);
+        f.runtime.completed_tick = 1;
+        f.cache->BeginStateBoundary();
+        Access::PollWritebacks(*f.cache);
+        f.cache->EndStateBoundary();
+        Access::PollWritebacks(*f.cache);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            CHECK_FALSE(f.cache->CanTickForState());
+            CHECK(f.cache->FlushGuestImages().kept_images == 1);
+            CHECK(f.bytes[0x40] == 0);
+            CHECK(f.bytes[0x10040] == 0);
+            CHECK(f.device.IsRangeCached(cpu_addr, 0x1000));
+        }
+        f.memory->Map(gpu_addr, cpu_addr, 0x10000, Tegra::PTEKind::PITCH, true);
+        REQUIRE(f.cache->CanTickForState());
+        CHECK(f.cache->FlushGuestImages().kept_images == 0);
+        CHECK(f.bytes[0x40] == 0x5a);
+        CHECK(f.runtime.freed_staging_tick == 1);
+        CHECK_FALSE(f.device.IsRangeCached(cpu_addr, 0x1000));
+    }
 
     SECTION("A load releases the overlap watch before the next upload") {
         REQUIRE_FALSE(Access::Find(*f.cache, gob, gpu_addr));

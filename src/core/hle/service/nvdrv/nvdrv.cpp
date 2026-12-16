@@ -4,6 +4,7 @@
 // SPDX-FileCopyrightText: 2021 Skyline Team and Contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <map>
 #include <utility>
 
 #include <fmt/ranges.h>
@@ -182,9 +183,28 @@ Module::Module(Core::System& system)
 
 Module::~Module() {}
 
-void Module::CaptureHostState(Core::SaveState::HostCapture& capture) {
-    container.CaptureHostState(capture);
+std::vector<Tegra::MemoryManager*> Module::AddressSpacesAtStop() const {
+    std::vector<Tegra::MemoryManager*> spaces;
     for (const auto& [fd, device] : open_files) {
+        if (auto* manager = device->AddressSpaceAtStop()) {
+            spaces.push_back(manager);
+        }
+    }
+    return spaces;
+}
+
+void Module::CaptureHostState(Core::SaveState::HostCapture& capture) {
+    std::map<DeviceFD, std::vector<u8>> files;
+    for (const auto& [fd, device] : open_files) {
+        const auto name = device->DeviceName();
+        files.emplace(fd, std::vector<u8>(name.begin(), name.end()));
+    }
+    capture.RequireSame("NV device descriptors", files);
+    capture.Copy(next_fd);
+    container.CaptureHostState(capture);
+    container.GetNvMapFile().CapturePins(capture);
+    for (const auto& [fd, name] : files) {
+        const auto& device = open_files.at(fd);
         device->CaptureHostState(capture);
     }
     Devices::Nx2GpuMemoryRegistry::Get().CaptureHostState(capture);

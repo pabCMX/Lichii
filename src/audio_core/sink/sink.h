@@ -97,6 +97,11 @@ public:
         return system_channels;
     }
 
+    /// A load can open a temporary stream before it commits the saved channel count.
+    void RestoreSystemChannels(u32 channels) {
+        system_channels = channels;
+    }
+
 protected:
     /// Master volume, persists stream lifetimes
     f32 device_volume{1.0f};

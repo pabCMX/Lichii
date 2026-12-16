@@ -975,8 +975,24 @@ void GPU::RunInOrder(std::function<void()>&& func, bool before_later_reads) {
     impl->RunInOrder(std::move(func), before_later_reads);
 }
 
-void GPU::RunAtBoundary(std::function<void()>&& func) {
-    impl->gpu_thread.Run(std::move(func), true, false, true);
+bool GPU::RunAtBoundary(std::function<void()>&& func) {
+    return impl->gpu_thread.TryRunAtBoundary(
+        [this, func = std::move(func)] {
+            auto* rasterizer = Renderer().ReadRasterizer();
+            if (rasterizer) {
+                rasterizer->BeginStateBoundary();
+            }
+            SCOPE_EXIT {
+                if (rasterizer) {
+                    rasterizer->EndStateBoundary();
+                }
+            };
+            auto& split = VideoCommon::GpuSplit::Get();
+            if (split.Active()) {
+                split.Drain(VideoCommon::DrainSite::Other);
+            }
+            func();
+        });
 }
 
 void GPU::MapInOrder(GPUVAddr gpu_addr, u64 size, std::function<void()>&& func) {

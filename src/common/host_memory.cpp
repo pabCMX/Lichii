@@ -8,10 +8,12 @@
 #include <iterator>
 #include "common/container/unordered_map.h"
 #include <boost/icl/separate_interval_set.hpp>
+#include <fmt/format.h>
 #include <windows.h>
 #include <psapi.h>
 #include <shared_mutex>
 #include <span>
+#include <stdexcept>
 #include <vector>
 #include "common/dynamic_library.h"
 
@@ -134,6 +136,15 @@ static void GetFuncAddress(Common::DynamicLibrary& dll, const char* name, T& pfn
     }
 }
 
+static thread_local const HostMemory* restoring_arena{};
+
+HostMemory::MappingRestore::MappingRestore(const HostMemory& arena)
+    : previous{std::exchange(restoring_arena, &arena)} {}
+
+HostMemory::MappingRestore::~MappingRestore() {
+    restoring_arena = previous;
+}
+
 class HostMemory::Impl {
 public:
     explicit Impl(size_t backing_size_, size_t virtual_size_)
@@ -242,12 +253,19 @@ public:
             Split(virtual_offset, length);
         }
         ASSERT(placeholders.find({virtual_offset, virtual_offset + length}) == placeholders.end());
-        TrackPlaceholder(virtual_offset, host_offset, length);
-
-        if (!MapView(virtual_offset, host_offset, length)) {
-            LOG_CRITICAL(HW_Memory, "Failed to map placeholder at {:#x}, {:#x} bytes, error {}",
-                         virtual_offset, length, GetLastError());
+        try {
+            if (MapView(virtual_offset, host_offset, length)) {
+                return;
+            }
+        } catch (...) {
+            RejoinFreeGap(virtual_offset, length);
+            throw;
         }
+        const DWORD error = GetLastError();
+        LOG_CRITICAL(HW_Memory, "Failed to map placeholder at {:#x}, {:#x} bytes, error {}",
+                     virtual_offset, length, error);
+        RejoinFreeGap(virtual_offset, length);
+        FailRestore("failed to map a fastmem view", virtual_offset, error);
     }
 
     void Unmap(size_t virtual_offset, size_t length) {
@@ -287,6 +305,7 @@ public:
             const size_t offset = (std::max)(it->lower(), virtual_offset);
             const size_t protect_length = (std::min)(it->upper(), virtual_end) - offset;
             if (!VirtualProtect(virtual_base + offset, protect_length, new_flags, &old_flags)) {
+                FailRestore("failed to protect a fastmem view", offset);
                 LOG_CRITICAL(HW_Memory, "Failed to change virtual memory protect rules");
             }
             ++it;
@@ -325,14 +344,14 @@ public:
 private:
     /// Release all resources in the object
     void Release() {
-        if (!placeholders.empty()) {
+        if (!placeholders.empty() || coalesce_failed) {
             for (const auto& placeholder : placeholders) {
                 if (!pfn_UnmapViewOfFile2(process, virtual_base + placeholder.lower(),
                                           MEM_PRESERVE_PLACEHOLDER)) {
                     LOG_CRITICAL(HW_Memory, "Failed to unmap virtual memory placeholder");
                 }
             }
-            Coalesce(0, virtual_size);
+            Coalesce(0, virtual_size, false);
         }
         if (virtual_base) {
             if (!VirtualFree(virtual_base, 0, MEM_RELEASE)) {
@@ -357,8 +376,17 @@ private:
         }
     }
 
-    /// Unmap one placeholder in the given range (partial unmaps are supported)
-    /// Return true when there are no more placeholders to unmap
+    void FailRestore(const char* reason, size_t offset, DWORD error = GetLastError()) const {
+        if (restoring_arena && restoring_arena->impl.get() == this) {
+            if (error != ERROR_SUCCESS) {
+                throw std::runtime_error{
+                    fmt::format("{} at {:#x} (Windows error {})", reason, offset, error)};
+            }
+            throw std::runtime_error{fmt::format("{} at {:#x}", reason, offset)};
+        }
+    }
+
+    /// Return true after unmapping one overlapping view, so the caller checks for more.
     bool UnmapOnePlaceholder(size_t virtual_offset, size_t length) {
         const auto it = placeholders.find({virtual_offset, virtual_offset + length});
         const auto begin = placeholders.begin();
@@ -398,48 +426,38 @@ private:
 
         if (!pfn_UnmapViewOfFile2(process, virtual_base + placeholder_begin,
                                   MEM_PRESERVE_PLACEHOLDER)) {
+            FailRestore("failed to unmap a fastmem view", placeholder_begin);
             LOG_CRITICAL(HW_Memory, "Failed to unmap placeholder");
+            return false;
         }
+        const size_t coalesce_begin =
+            split_left ? unmap_begin : it == begin ? 0 : std::prev(it)->upper();
+        const auto next = std::next(it);
+        const size_t coalesce_end =
+            split_right ? unmap_end : next == end ? virtual_size : next->lower();
+        UntrackPlaceholder(it);
         // Guest accesses can still race the remap, including the brief interval between mapping
         // a kept view read-write and restoring its protections.
         if (split_left || split_right) {
-            Split(unmap_begin, unmap_end - unmap_begin);
-            if (split_left) {
-                MapKeptPiece(placeholder_begin, host_offset, unmap_begin - placeholder_begin,
-                             runs.first(left_runs));
-            }
-            if (split_right) {
-                MapKeptPiece(unmap_end, host_offset + unmap_end - placeholder_begin,
-                             placeholder_end - unmap_end, runs.subspan(left_runs));
+            try {
+                Split(unmap_begin, unmap_end - unmap_begin);
+                if (split_left) {
+                    MapKeptPiece(placeholder_begin, host_offset, unmap_begin - placeholder_begin,
+                                 runs.first(left_runs));
+                }
+                if (split_right) {
+                    MapKeptPiece(unmap_end, host_offset + unmap_end - placeholder_begin,
+                                 placeholder_end - unmap_end, runs.subspan(left_runs));
+                }
+            } catch (...) {
+                RejoinFreeGap(unmap_begin, unmap_end - unmap_begin);
+                throw;
             }
             protect_lock.unlock();
         }
 
-        size_t coalesce_begin = unmap_begin;
-        if (!split_left) {
-            // Try to coalesce pages to the left
-            coalesce_begin = it == begin ? 0 : std::prev(it)->upper();
-            if (coalesce_begin != placeholder_begin) {
-                Coalesce(coalesce_begin, unmap_end - coalesce_begin);
-            }
-        }
-        if (!split_right) {
-            // Try to coalesce pages to the right
-            const auto next = std::next(it);
-            const size_t next_begin = next == end ? virtual_size : next->lower();
-            if (placeholder_end != next_begin) {
-                // We can coalesce to the right
-                Coalesce(coalesce_begin, next_begin - coalesce_begin);
-            }
-        }
-        // Remove and reinsert placeholder trackers
-        UntrackPlaceholder(it);
-        if (split_left) {
-            TrackPlaceholder(placeholder_begin, host_offset, unmap_begin - placeholder_begin);
-        }
-        if (split_right) {
-            TrackPlaceholder(unmap_end, host_offset + unmap_end - placeholder_begin,
-                             placeholder_end - unmap_end);
+        if (coalesce_begin != unmap_begin || coalesce_end != unmap_end) {
+            Coalesce(coalesce_begin, coalesce_end - coalesce_begin);
         }
         return true;
     }
@@ -454,10 +472,12 @@ private:
         while (offset < end) {
             MEMORY_BASIC_INFORMATION info{};
             if (VirtualQuery(virtual_base + offset, &info, sizeof(info)) != sizeof(info)) {
+                FailRestore("failed to query fastmem protection", offset);
                 UNREACHABLE_MSG("Failed to query protection at {:#x}, error {}", offset,
                                 GetLastError());
             }
             if (info.State != MEM_COMMIT || info.Protect == 0) {
+                FailRestore("a retained fastmem view is missing", offset, ERROR_SUCCESS);
                 UNREACHABLE_MSG("Expected committed pages at {:#x}, got state {:#x}, protection {:#x}",
                                 offset, info.State, info.Protect);
             }
@@ -476,12 +496,14 @@ private:
                       std::span<const ProtectionRun> runs) {
         // Map read-write so a later Protect can make the pages writable again.
         if (!MapView(virtual_offset, host_offset, length)) {
+            FailRestore("failed to remap a retained fastmem view", virtual_offset);
             UNREACHABLE_MSG("Failed to remap kept view at {:#x}, error {}", virtual_offset,
                             GetLastError());
         }
         for (const auto& run : runs) {
             DWORD old_flags{};
             if (!VirtualProtect(virtual_base + run.offset, run.length, run.flags, &old_flags)) {
+                FailRestore("failed to restore fastmem protection", run.offset);
                 UNREACHABLE_MSG("Failed to restore protection {:#x} for {:#x} bytes at {:#x}, error {}",
                                 run.flags, run.length, run.offset, GetLastError());
             }
@@ -489,29 +511,55 @@ private:
     }
 
     bool MapView(size_t virtual_offset, size_t host_offset, size_t length) {
-        return pfn_MapViewOfFile3(backing_handle, process, virtual_base + virtual_offset, host_offset,
-                                  length, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr,
-                                  0) != nullptr;
+        // Allocate both records under the lock before Windows takes the placeholder.
+        placeholder_host_pointers.emplace(virtual_offset, host_offset);
+        try {
+            placeholders.insert({virtual_offset, virtual_offset + length});
+        } catch (...) {
+            placeholder_host_pointers.erase(virtual_offset);
+            throw;
+        }
+        if (pfn_MapViewOfFile3(backing_handle, process, virtual_base + virtual_offset, host_offset,
+                               length, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0)) {
+            return true;
+        }
+        const DWORD error = GetLastError();
+        UntrackPlaceholder(placeholders.find({virtual_offset, virtual_offset + length}));
+        SetLastError(error);
+        return false;
     }
 
     void Split(size_t virtual_offset, size_t length) {
         if (!VirtualFreeEx(process, reinterpret_cast<LPVOID>(virtual_base + virtual_offset), length,
                            MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
+            FailRestore("failed to split a fastmem placeholder", virtual_offset);
             LOG_CRITICAL(HW_Memory, "Failed to split placeholder at {:#x}, {:#x} bytes, error {}",
                          virtual_offset, length, GetLastError());
         }
     }
 
-    void Coalesce(size_t virtual_offset, size_t length) {
+    void Coalesce(size_t virtual_offset, size_t length, bool restoring = true) {
         if (!VirtualFreeEx(process, reinterpret_cast<LPVOID>(virtual_base + virtual_offset), length,
                            MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)) {
+            // The final view can already be gone. Teardown must still join the reservation.
+            coalesce_failed = true;
+            if (restoring) {
+                FailRestore("failed to join fastmem placeholders", virtual_offset);
+            }
             LOG_CRITICAL(HW_Memory, "Failed to coalesce placeholders");
         }
     }
 
-    void TrackPlaceholder(size_t virtual_offset, size_t host_offset, size_t length) {
-        placeholders.insert({virtual_offset, virtual_offset + length});
-        placeholder_host_pointers.emplace(virtual_offset, host_offset);
+    // A failed map has no record to unmap later. Join its placeholder with the free
+    // space on either side so a retry or teardown can use the whole gap.
+    void RejoinFreeGap(size_t offset, size_t length) {
+        const auto next = placeholders.upper_bound({offset, offset + length});
+        const size_t begin = next == placeholders.begin() ? 0 : std::prev(next)->upper();
+        const size_t end = next == placeholders.end() ? virtual_size : next->lower();
+        // Even a request for the whole gap can span several OS placeholders.
+        if (begin <= offset && offset + length <= end) {
+            Coalesce(begin, end - begin, false);
+        }
     }
 
     void UntrackPlaceholder(boost::icl::separate_interval_set<size_t>::iterator it) {
@@ -541,6 +589,7 @@ private:
 
     std::mutex placeholder_mutex;                                 ///< Mutex for placeholders
     std::shared_mutex protect_mutex;
+    bool coalesce_failed{};
     std::vector<ProtectionRun> kept_protections;
     boost::icl::separate_interval_set<size_t> placeholders;       ///< Mapped placeholders
     ::Common::unordered_map<size_t, size_t> placeholder_host_pointers; ///< Placeholder backing offset
