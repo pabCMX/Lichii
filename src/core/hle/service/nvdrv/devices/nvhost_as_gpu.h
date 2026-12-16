@@ -205,15 +205,15 @@ private:
             Pack(out, mapping.sparse_alloc);
         }
         friend bool Unpack(Common::SaveState::Unpacker& in, Mapping& mapping) {
-            bool fixed{}, big_page{}, sparse{};
+            bool is_fixed{}, is_big_page{}, is_sparse{};
             if (!Unpack(in, mapping.ptr) || !Unpack(in, mapping.offset) ||
                 !Unpack(in, mapping.size) || !Unpack(in, mapping.handle) ||
-                !Unpack(in, fixed) || !Unpack(in, big_page) || !Unpack(in, sparse)) {
+                !Unpack(in, is_fixed) || !Unpack(in, is_big_page) || !Unpack(in, is_sparse)) {
                 return false;
             }
-            mapping.fixed = fixed;
-            mapping.big_page = big_page;
-            mapping.sparse_alloc = sparse;
+            mapping.fixed = is_fixed;
+            mapping.big_page = is_big_page;
+            mapping.sparse_alloc = is_sparse;
             return true;
         }
     };
