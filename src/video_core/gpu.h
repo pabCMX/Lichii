@@ -306,8 +306,8 @@ public:
     /// Runs func on the GPU thread after the command lists submitted so far, at a command
     /// boundary. With the GPU split it runs on the front thread with the back drained, so func
     /// may read and write the channels' state, and reach the rasterizer through GpuSplit::Run.
-    /// A save state stop holds the GPU thread in such a func.
-    void RunAtBoundary(std::function<void()>&& func);
+    /// A save state stop holds the GPU thread in such a func. False if the queue is busy.
+    [[nodiscard]] bool RunAtBoundary(std::function<void()>&& func);
 
     /// RunInOrder for GPU memory maps: also done before the GPU thread reads the command lists
     /// submitted later (with the GPU split, on its front rather than its back).

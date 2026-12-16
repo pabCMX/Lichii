@@ -34,7 +34,7 @@ Lichii updates older profiles once and keeps your custom shortcuts. If another a
 
 ## Limits
 
-Use the same Lichii build and game version that you used to save the state. Lichii checks the build but does not check the game's update version. If you saved during gameplay, wait until gameplay starts before you load the state.
+Use the same Lichii build and game version that you used to save the state. Lichii checks its own build and the game's main executable ID when available. It cannot detect every update, mod or change to external files. If you saved during gameplay, wait until gameplay starts before you load the state.
 
 - Save states require the Vulkan renderer and multicore CPU emulation.
 - Lichii cannot save while the video decoder is active, while the game uses a Joy-Con 2 as a mouse, or while a network socket is active or configured.
@@ -48,7 +48,7 @@ The game continues. A refused save leaves the slot unchanged.
 | Reason | What you can do |
 | --- | --- |
 | The game could not be stopped in time | Try again. |
-| The state does not match the running game | Load during gameplay with the Lichii build that saved the state, or save a new state. |
+| The state does not match the running game | Load during gameplay with the same Lichii build and game version, or save a new state. |
 | Try again later | Check the status bar for the cause. Wait until the activity ends, then try again. |
 | Save states work only with the Vulkan renderer | In **Configure > Graphics**, set **Graphics API** to **Vulkan**. |
 | Save states need multicore CPU emulation | In **Configure > System**, go to **Core** and enable **Multicore CPU emulation**. |
@@ -66,7 +66,9 @@ If you see "the load failed part way and the game stays stopped", **stop the gam
 
 A state can take several GiB. A save needs at least **5 GiB free**, even when you overwrite a slot. Lichii keeps the previous state until the new one is complete.
 
-All slots for a game share memory pages in the `#store` folder. Lichii skips pages filled with zeros and writes each distinct page only once. After a save, Lichii removes pages that no slot uses.
+All slots for a game share memory pages in the `#store` folder. Lichii skips pages filled with zeros and writes each distinct page only once. After a save, Lichii removes pages that no slot uses. Close the game in all instances before moving or replacing any state files.
+
+If a pack is missing or too short, Lichii refuses to load or reuse the missing pages. If a pack has no recorded modification time or its time changed, Lichii checks the affected pages before it uses them. Other slots can still load and save. To recover, close Lichii and restore the entire save state folder for that game from a matching backup.
 
 Slot folders are under `savestate/slots/<program id>/slot-N` in the Lichii cache.
 

@@ -140,7 +140,7 @@ public:
     std::unique_ptr<EmulatedConsole> console;
     std::unique_ptr<EmulatedDevices> devices;
     Kernel::KernelCore& kernel;
-    NpadStyleTag supported_style_tag{NpadStyleSet::All};
+    std::atomic<NpadStyleSet> supported_style_tag{NpadStyleSet::All};
     std::atomic<bool> nmouse_host_active{};
     std::atomic<bool> joycon2_guest_mouse_active{};
     std::atomic<u8> joycon2_sensors_placed{};

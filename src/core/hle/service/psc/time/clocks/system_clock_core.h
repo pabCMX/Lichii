@@ -31,6 +31,11 @@ public:
 
     void SetContextWriter(ContextWriter& context_writer) {
         m_context_writer = &context_writer;
+        while (!m_restored_events.empty()) {
+            auto& event = m_restored_events.front();
+            m_restored_events.pop_front();
+            LinkOperationEvent(event);
+        }
     }
 
     bool CheckClockSourceMatches();
@@ -47,10 +52,13 @@ public:
     Result SetContextAndWrite(const SystemClockContext& context);
 
     void LinkOperationEvent(OperationEvent& operation_event);
+    void RestoreOperationEvent(OperationEvent& operation_event);
+    void UnlinkOperationEvent(OperationEvent& operation_event);
 
 private:
     bool m_initialized{};
     ContextWriter* m_context_writer{};
+    OperationEvent::OperationEventList m_restored_events;
     SteadyClockCore& m_steady_clock;
     SystemClockContext m_context{};
 };

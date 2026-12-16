@@ -4,14 +4,17 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <memory>
 #include <new>
+#include <semaphore>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -20,10 +23,12 @@
 
 #include "common/savestate/memory_image.h"
 #include "common/savestate/state_file.h"
+#include "common/scope_exit.h"
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/device_memory.h"
 #include "core/file_sys/program_metadata.h"
+#include "core/hle/kernel/global_scheduler_context.h"
 #include "core/hle/kernel/k_auto_object_container.h"
 #include "core/hle/kernel/k_event.h"
 #include "core/hle/kernel/k_handle_table.h"
@@ -32,14 +37,26 @@
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_readable_event.h"
 #include "core/hle/kernel/k_scheduler.h"
+#include "core/hle/kernel/k_scoped_resource_reservation.h"
+#include "core/hle/kernel/k_session.h"
 #include "core/hle/kernel/k_system_resource.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/k_thread_queue.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/service/kernel_helpers.h"
+#include "core/hle/service/nx2_gsv.h"
+#include "core/hle/service/prepo/prepo.h"
+#include "core/hle/service/server_manager.h"
+#include "core/hle/service/sockets/bsd.h"
+#include "core/internal_network/network.h"
+#include "core/savestate/file_state.h"
 #include "core/savestate/guest_memory.h"
+#include "core/savestate/host_capture.h"
 #include "core/savestate/kernel_image.h"
+#include "core/savestate/manager.h"
 #include "core/savestate/pointer_table.h"
+#include "core/savestate/service_gate.h"
+#include "core/savestate/thread_rebuild.h"
 #include "tests/common/temp_file.h"
 #include "tests/core/savestate_census.h"
 #include "tests/core/system_test_context.h"
@@ -140,9 +157,13 @@ Kernel::KProcess* MakeProcess(Kernel::KernelCore& kernel, std::string_view name)
 
 /// The thread of a host thread of that process.
 Kernel::KThread* MakeHostThread(Core::System& system, Kernel::KProcess* process) {
+    Kernel::KScopedResourceReservation reservation{system.Kernel(), process,
+                                                   Kernel::LimitableResource::ThreadCountMax};
+    REQUIRE(reservation.Succeeded());
     Kernel::KThread* const thread = Kernel::KThread::Create(system.Kernel());
     REQUIRE(thread != nullptr);
     REQUIRE(Kernel::KThread::InitializeDummyThread(system, thread, process).IsSuccess());
+    reservation.Commit();
     Kernel::KThread::Register(system.Kernel(), thread);
     return thread;
 }
@@ -179,16 +200,19 @@ TEST_CASE("Save state kernel image is the same beside a memory pass", "[core][sa
     const Common::SaveState::BlockSnapshot snapshot{base + begin, ranges, ranges};
     REQUIRE(snapshot.Blocks() > 0);
     // The pass writes the store; the result is checked on this thread.
+    using Clock = std::chrono::steady_clock;
+    std::vector<std::pair<Clock::time_point, Clock::time_point>> writes;
     const auto save_memory = [&](const std::string& slot) {
         std::filesystem::create_directories(store.path / slot);
         Common::SaveState::MemoryImageStats stats;
         std::string error;
         Common::SaveState::PendingImage pending;
-        const bool ok =
-            Common::SaveState::WriteMemoryImage(store.path, base + begin, ranges, pending, stats,
-                                                error, &snapshot) &&
-            Common::SaveState::CommitMemoryImage(pending, store.path / slot / "memory.bin", stats,
-                                                 error);
+        const auto start = Clock::now();
+        const bool written = Common::SaveState::WriteMemoryImage(
+            store.path, base + begin, ranges, pending, stats, error, &snapshot);
+        const bool ok = written && Common::SaveState::CommitMemoryImage(
+                                       pending, store.path / slot / "memory.bin", stats, error);
+        writes.emplace_back(start, Clock::now());
         pending.Settle();
         return ok;
     };
@@ -199,25 +223,51 @@ TEST_CASE("Save state kernel image is the same beside a memory pass", "[core][sa
     REQUIRE(save_memory("alone"));
     nlohmann::json beside;
     std::atomic<bool> kernel_done{false};
+    std::binary_semaphore memory_started{0};
+    std::binary_semaphore kernel_started{0};
+    writes.clear();
+    Clock::time_point kernel_start{}, kernel_end{};
     bool memory_ok = true;
     int passes = 0;
     Common::SaveState::RunWithMemoryPass(
         [&] {
-            // At least one pass, and passes for as long as the kernel image runs.
+            memory_started.release();
+            // RunWithMemoryPass can fall back to sequential calls if the thread fails.
+            if (!kernel_started.try_acquire_for(std::chrono::seconds{5})) {
+                return;
+            }
             do {
                 memory_ok = memory_ok && save_memory(fmt::format("beside-{}", passes));
                 ++passes;
             } while (!kernel_done.load() && passes < 1000);
         },
         [&] {
+            memory_started.acquire();
+            kernel_start = Clock::now();
+            kernel_started.release();
             beside = Core::SaveState::SaveKernelImageAtStop(a.system, beside_file.path, stop_time);
+            kernel_end = Clock::now();
             kernel_done.store(true);
         });
+    REQUIRE(passes > 0);
     REQUIRE(memory_ok);
     REQUIRE(beside.value("error", std::string{}).empty());
+    // Time measured inside the call excludes a delay after releasing the worker
+    // or before recording the return. It bounds the latest start and earliest end.
+    std::chrono::duration<double, std::milli> inside{};
+    for (const char* step : {"scan", "anchors", "capture", "layout", "file"}) {
+        inside += std::chrono::duration<double, std::milli>{beside.at("step_ms").at(step).get<double>()};
+    }
+    REQUIRE(std::ranges::any_of(writes, [&](const auto& write) {
+        return write.first < kernel_start + inside && write.second > kernel_end - inside;
+    }));
     const auto bytes = [](const std::filesystem::path& path) {
         std::ifstream file{path, std::ios::binary};
-        return std::vector<char>{std::istreambuf_iterator<char>{file}, {}};
+        REQUIRE(file.is_open());
+        std::vector<char> contents{std::istreambuf_iterator<char>{file}, {}};
+        REQUIRE_FALSE(contents.empty());
+        REQUIRE(contents.size() == std::filesystem::file_size(path));
+        return contents;
     };
     CHECK(bytes(alone_file.path) == bytes(beside_file.path));
     std::vector<std::string> slots{"alone"};
@@ -756,6 +806,25 @@ TEST_CASE("A kernel image keeps the wait of a thread that is not the game's",
     b.Enter();
 }
 
+TEST_CASE("A changed game executable refuses a load before restore", "[core][savestate]") {
+    ScopedSystemTestContext environment;
+    const TestTempFile path{"lichii-test-build-id.lxstate"};
+    Machine machine;
+    REQUIRE_FALSE(
+        Core::SaveState::SaveKernelImageAtStop(machine.system, path.path, 0).contains("error"));
+    std::string error;
+    auto image = Core::SaveState::ReadKernelImage(path.path, error);
+    REQUIRE(image);
+    CHECK(image->layout.at("exe_size").get<u64>() > 0);
+    image->layout.erase("application_build_id");
+    CHECK_FALSE(image->CheckIdentity(machine.system).empty());
+    machine.system.SetApplicationProcessBuildID({1});
+    const auto refused =
+        Core::SaveState::LoadKernelImageAtStop(machine.system, path.path, 0, {}, true);
+    REQUIRE(refused.contains("error"));
+    CHECK(refused.at("error").get<std::string>().find("executable") != std::string::npos);
+}
+
 // A service makes its helper threads while other services start, so the same thread has
 // another slot in another boot. Host code of this boot names its own slot.
 TEST_CASE("A thread of a kernel image goes to the slot of this machine's thread of its role",
@@ -769,6 +838,13 @@ TEST_CASE("A thread of a kernel image goes to the slot of this machine's thread 
     Kernel::KProcess* const two_a = MakeProcess(a.system.Kernel(), "two");
     Kernel::KThread* const thread_one_a = MakeHostThread(a.system, one_a);
     Kernel::KThread* const thread_two_a = MakeHostThread(a.system, two_a);
+    {
+        auto& kernel = a.system.Kernel();
+        kernel.SetCurrentEmuThread(thread_one_a);
+        Kernel::KScopedSchedulerLock lock{kernel};
+        thread_one_a->RecordStartupThread(kernel, thread_two_a);
+    }
+    a.Enter();
     const u64 id_one = thread_one_a->GetThreadId();
     const u64 id_two = thread_two_a->GetThreadId();
     // Two events with names, as a service gives them. The first one is signaled, and it has
@@ -825,6 +901,14 @@ TEST_CASE("A thread of a kernel image goes to the slot of this machine's thread 
     CHECK(thread_two_b->GetThreadId() == id_two);
     CHECK(thread_two_b->GetOwnerProcess() == two_b);
     CHECK(thread_one_b->IsDummyThread());
+    REQUIRE(thread_one_b->PendingStartedThreads().size() == 1);
+    CHECK(thread_one_b->PendingStartedThreads().front() == thread_two_b);
+    thread_one_b->RestoreStartedThreads({});
+    thread_two_b->Close(b.system.Kernel());
+    a.Enter();
+    thread_one_a->RestoreStartedThreads({});
+    thread_two_a->Close(a.system.Kernel());
+    b.Enter();
     // The event that machine b's service holds as "first" has the state of the file's first.
     CHECK(loaded["events_at_another_slot_than_in_the_file"] == 2);
     {
@@ -883,8 +967,8 @@ TEST_CASE("A thread of a kernel image goes to the slot of this machine's thread 
     b.Enter();
 }
 
-// The saved map places the heap at a different physical address. LoadStateFiles restores
-// the images before it applies that map. Subsequent heap writes must use the saved address.
+// The saved map places the heap at a different physical address. A failed rebuild must
+// recover the old translations. Subsequent writes after a successful load use the saved address.
 TEST_CASE("A load maps the heap to the restored pages", "[core][savestate]") {
     ScopedSystemTestContext environment;
     constexpr u64 Page = 0x1000;
@@ -1004,7 +1088,24 @@ TEST_CASE("A load maps the heap to the restored pages", "[core][savestate]") {
         b.system, *file, b.system.CoreTiming().GetGlobalTimeNs().count(), &memory);
     INFO(loaded.dump());
     REQUIRE(loaded.value("error", std::string{}).empty());
-    REQUIRE(Core::SaveState::ApplyLoadedHostMap(b.system, own, file_map).empty());
+    auto plan = Core::SaveState::PlanHostMapRestore(b.system, own, file_map);
+    REQUIRE(plan);
+    const auto fail = [&] {
+        CHECK(b.HostMapJson() == file_map);
+        throw std::bad_alloc{};
+    };
+    REQUIRE_THROWS_AS(Core::SaveState::CommitHostMap(b.system, own, *plan, fail), std::bad_alloc);
+    CHECK(Core::SaveState::HostMap(b.system, *b.process) == own);
+    plan = Core::SaveState::PlanHostMapRestore(b.system, own, file_map);
+    REQUIRE(plan);
+    // A mapping can stop after writing the software page and before installing its view.
+    auto& entries = b.process->GetPageTable().GetImpl().entries;
+    entries.GetAndFault(heap / Page)
+        .Store(false, Common::PageType::Memory, 1, b.GuestBase() + far_at - heap);
+    Core::SaveState::RestoreHostTranslations(b.system, *b.process, plan->changed,
+                                             plan->change.unmap);
+    CHECK(Core::SaveState::HostMap(b.system, *b.process) == own);
+    Core::SaveState::CommitHostMap(b.system, own, *plan, [] {});
     CHECK(b.HostMapJson() == file_map);
     for (u64 page = 0; page < HeapSize / Page; ++page) {
         CHECK(read_heap(b, heap, page) == mark(2, page));
@@ -1015,4 +1116,584 @@ TEST_CASE("A load maps the heap to the restored pages", "[core][savestate]") {
     CHECK(at(b, far_at) == Written);
     CHECK(at(b, first->target) == previous);
     a.Enter();
+}
+
+TEST_CASE("GPU map lists must be arrays even when empty", "[core][savestate]") {
+    using namespace Core::SaveState;
+    using json = nlohmann::json;
+    const auto valid = MapTablesToJson({.device = {}, .spaces = {{7, {{1, 2}}, {{3, 4}}}}});
+    const auto table = MapTablesFromJson(valid);
+    REQUIRE(table.spaces.at(0).id == 7);
+    CHECK(table.spaces.at(0).maps.at(0).address == 1);
+    CHECK(table.spaces.at(0).big.at(0).address == 3);
+    for (const char* path : {"/device", "/spaces", "/spaces/0/maps",
+                             "/spaces/0/big", "/spaces/0/kinds"}) {
+        auto bad = valid;
+        bad.at(json::json_pointer{path}) = json::object();
+        CHECK_THROWS_AS(MapTablesFromJson(bad), json::type_error);
+    }
+}
+
+TEST_CASE("A save keeps repeated event names within one boot", "[core][savestate]") {
+    ScopedSystemTestContext environment;
+    const TestTempFile path{"lichii-test-event-names.lxstate"};
+    Machine machine;
+    auto& kernel = machine.system.Kernel();
+    auto* first = MakeEvent(kernel);
+    auto* second = MakeEvent(kernel);
+    for (auto* event : {first, second}) {
+        Service::KernelHelpers::SetDebugEventName(&event->GetReadableEvent(), "same");
+    }
+    const auto result = Core::SaveState::SaveKernelImageAtStop(machine.system, path.path, 0);
+    REQUIRE_FALSE(result.contains("error"));
+    REQUIRE(first->Signal(kernel).IsSuccess());
+    REQUIRE_FALSE(Core::SaveState::LoadKernelImageAtStop(machine.system, path.path, 0)
+                      .contains("error"));
+    {
+        Kernel::KScopedSchedulerLock lock{kernel};
+        CHECK_FALSE(first->GetReadableEvent().IsSignaled(kernel));
+    }
+    Service::KernelHelpers::ResetDebugEventNames();
+    for (auto* event : {second, first}) {
+        Service::KernelHelpers::SetDebugEventName(&event->GetReadableEvent(), "same");
+    }
+    CHECK(Core::SaveState::LoadKernelImageAtStop(machine.system, path.path, 0)
+              .contains("events_with_a_repeated_name"));
+    for (auto* event : {first, second}) {
+        Service::KernelHelpers::ClearDebugEventName(&event->GetReadableEvent());
+        CloseEvent(kernel, event);
+    }
+}
+
+TEST_CASE("Kernel preflight checks heap identities and wait lists", "[core][savestate]") {
+    ScopedSystemTestContext environment;
+    const TestTempFile path{"lichii-test-layout.lxstate"};
+    Machine machine;
+    auto* event = MakeEvent(machine.system.Kernel());
+    auto& kernel = machine.system.Kernel();
+    auto* thread = MakeHostThread(machine.system, machine.process);
+    auto objects = thread->GetSynchronizationObjectBuffer();
+    objects[0] = &event->GetReadableEvent();
+    thread->GetContext().r[2] = 1;
+    thread->SetCurrentSvcPlusOne(0x18 + 1);
+    auto wait = Kernel::KSynchronizationObject::MakeWait(kernel, thread, objects.data(), 1);
+    {
+        Kernel::KScopedSchedulerLock lock{kernel};
+        thread->BeginWait(kernel, wait.queue.get());
+        thread->SetWaitReasonForDebugging(Kernel::ThreadWaitReasonForDebugging::Synchronization);
+        const std::array nodes{wait.nodes.get()};
+        objects[0]->LinkWaiters(nodes);
+    }
+    using namespace Core::SaveState;
+    REQUIRE_FALSE(SaveKernelImageAtStop(machine.system, path.path, 0).contains("error"));
+    std::string error;
+    auto file = ReadKernelImage(path.path, error);
+    REQUIRE(file);
+    const auto check = [&] {
+        return LoadKernelImageAtStop(machine.system, *file, 0, nullptr, true);
+    };
+    REQUIRE(check().value("checked", false));
+    auto& lists = file->layout.at("wait_lists");
+    REQUIRE(lists.size() == 1);
+    const auto actual = lists.at(0).at("threads").at(0);
+    lists.at(0)["threads"].push_back(actual);
+    CHECK(check().contains("error"));
+    lists.at(0)["threads"] = nlohmann::json::array({lists.at(0).at("object")});
+    CHECK(check().contains("error"));
+    lists.at(0)["threads"] = nlohmann::json::object();
+    CHECK(check().contains("error"));
+    lists.at(0)["threads"] = nlohmann::json::array();
+    lists.at(0).erase("object");
+    CHECK(check().contains("error"));
+    lists.clear();
+    CHECK(check().contains("error"));
+    REQUIRE(event->Signal(kernel).IsSuccess());
+    thread->SetCurrentSvcPlusOne(0);
+    thread->Close(kernel);
+    auto& heaps = file->layout.at("heaps");
+    heaps.at(1) = heaps.at(0);
+    CHECK(check().value("error", std::string{}).find("repeats") != std::string::npos);
+    CloseEvent(machine.system.Kernel(), event);
+}
+
+TEST_CASE("A load keeps the debugger's watchpoints and executable map tags", "[core][savestate]") {
+    ScopedSystemTestContext environment;
+    Machine machine{true};
+    auto& process = *machine.process;
+    auto& kernel = machine.system.Kernel();
+    constexpr u64 page = 4096;
+    Kernel::KProcessAddress heap{};
+    REQUIRE(process.GetPageTable().SetMaxHeapSize(page).IsSuccess());
+    REQUIRE(process.GetPageTable().SetHeapSize(&heap, page).IsSuccess());
+    const TestTempFile path{"lichii-test-watch.lxstate"};
+    using namespace Core::SaveState;
+    REQUIRE_FALSE(SaveKernelImageAtStop(machine.system, path.path, 0).contains("error"));
+    const auto own = HostMap(machine.system, process);
+    auto map = machine.HostMapJson();
+    const auto found = std::ranges::find_if(map, [&](const auto& row) {
+        return row.at(0) == GetInteger(heap);
+    });
+    REQUIRE(found != map.end());
+    auto& run = *found;
+    run.at(3) = HostMapRead | HostMapExecute;
+    REQUIRE(PlanHostMapRestore(machine.system, own, map));
+    run.at(3) = HostMapRead | HostMapWrite;
+    const auto type = Kernel::DebugWatchpointType::Write;
+    REQUIRE(process.InsertWatchpoint(kernel, heap, 4, type));
+    CHECK_FALSE(PlanHostMapRestore(machine.system, own, nlohmann::json::array()));
+    REQUIRE_FALSE(LoadKernelImageAtStop(machine.system, path.path, 0).contains("error"));
+    process.GetMemory().MarkRegionDebug(heap, page, false);
+    REQUIRE(ApplyLoadedHostMap(machine.system, own, map).empty());
+    CHECK(process.GetPageTable().GetImpl().entries[GetInteger(heap) / page].Type() ==
+          Common::PageType::DebugMemory);
+    CHECK(process.RemoveWatchpoint(kernel, heap, 4, type));
+}
+
+TEST_CASE("A late thread restore failure leaves a working kernel for shutdown and restart",
+          "[core][savestate]") {
+    using namespace Core::SaveState;
+    ScopedSystemTestContext environment;
+    Settings::values.use_multi_core.SetValue(true);
+    Machine machine;
+    auto& system = machine.system;
+    auto& kernel = system.Kernel();
+    auto& states = system.SaveStates();
+    states.Start();
+    auto* event = MakeEvent(kernel);
+    auto* service = MakeProcess(kernel, "service");
+    auto* thread = MakeHostThread(system, service);
+    const TestTempFile path{"lichii-late-restore.lxstate"};
+    REQUIRE_FALSE(SaveKernelImageAtStop(system, path.path, 0).contains("error"));
+    std::string error;
+    auto file = ReadKernelImage(path.path, error);
+    REQUIRE(file);
+    const auto saved_processes = kernel.GetProcessList().size();
+    kernel.AppendNewProcess(service);
+    REQUIRE(event->Signal(kernel).IsSuccess());
+    std::vector<std::string> missing;
+    REQUIRE(states.Gate().Close(std::chrono::milliseconds{100}, missing));
+    REQUIRE(LoadKernelImageAtStop(system, *file, 0, nullptr, true).value("checked", false));
+    {
+        const auto fail = [&](const nlohmann::json&) {
+            CHECK(kernel.GetProcessList().size() == saved_processes);
+            Kernel::KScopedSchedulerLock lock{kernel};
+            CHECK_FALSE(event->GetReadableEvent().IsSignaled(kernel));
+            throw std::bad_alloc{};
+        };
+        REQUIRE_THROWS_AS(LoadKernelImageAtStop(system, *file, 0, nullptr, false, nullptr, fail),
+                          std::bad_alloc);
+    }
+    {
+        Kernel::KScopedSchedulerLock lock{kernel};
+        CHECK(event->GetReadableEvent().IsSignaled(kernel));
+    }
+    CHECK(kernel.GetProcessList().size() == saved_processes + 1);
+    kernel.RemoveProcess(service);
+    CloseEvent(kernel, event);
+    thread->Close(kernel);
+    states.Stop();
+    system.CoreTiming().ClearPendingEvents();
+    kernel.Shutdown();
+    states.AfterShutdown();
+    kernel.Initialize();
+    states.Start();
+    CHECK_NOTHROW(states.FileSession());
+    CHECK(states.Gate().Close(std::chrono::milliseconds{100}, missing));
+    states.Stop();
+}
+
+TEST_CASE("An unstarted game thread gets a guest entry stack on load", "[core][savestate]") {
+    ScopedSystemTestContext environment;
+    Settings::values.use_multi_core.SetValue(true);
+    Core::System system;
+    REQUIRE(system.Initialize());
+    auto& kernel = system.Kernel();
+    Kernel::KThread bootstrap{kernel};
+    REQUIRE(Kernel::KThread::InitializeDummyThread(system, &bootstrap, nullptr).IsSuccess());
+    kernel.SetCurrentEmuThread(&bootstrap);
+    kernel.Initialize();
+    SCOPE_EXIT {
+        system.CoreTiming().ClearPendingEvents();
+        kernel.Shutdown();
+        kernel.SetCurrentEmuThread(nullptr);
+        kernel.UnregisterKernelObject(&bootstrap);
+    };
+    // A slab slot does not run the process destructor that releases its host page table.
+    Kernel::KProcess process{kernel};
+    Kernel::KAutoObject::Create(&process);
+    SCOPE_EXIT { kernel.UnregisterKernelObject(&process); };
+    REQUIRE(process.LoadFromMetadata(kernel, FileSys::ProgramMetadata::GetDefault(), 0x1000, {}, 0)
+                .IsSuccess());
+    kernel.SetApplicationProcess(&process);
+    SCOPE_EXIT {
+        kernel.SetApplicationProcess(nullptr);
+        process.Finalize(kernel);
+    };
+    Kernel::KScopedResourceReservation reservation{kernel, &process,
+                                                   Kernel::LimitableResource::ThreadCountMax};
+    REQUIRE(reservation.Succeeded());
+    auto* thread = Kernel::KThread::Create(kernel);
+    REQUIRE(thread);
+    REQUIRE(Kernel::KThread::InitializeUserThread(system, thread, {}, 0, {}, 44, 0,
+                                                  &process)
+                .IsSuccess());
+    reservation.Commit();
+    Kernel::KThread::Register(kernel, thread);
+    REQUIRE(thread->GetState() == Kernel::ThreadState::Initialized);
+    thread->GetHostContext().reset();
+    const auto report =
+        Core::SaveState::RebuildThreadsAfterLoad(system, nlohmann::json::array());
+    CHECK_FALSE(report.contains("problems"));
+    CHECK(thread->GetHostContext() != nullptr);
+    kernel.GlobalSchedulerContext().RemoveThread(thread);
+    thread->Close(kernel);
+}
+
+namespace {
+
+// The kernel-only machine has no Host1x. Keep the same event slot and first-wait
+// flag that INx2Vi2Session supplies to the file visitor.
+struct FrameWaitSession final : Service::SessionRequestHandler {
+    explicit FrameWaitSession(Core::System& system)
+        : SessionRequestHandler{system.Kernel(), "nx2:vi2"}, context{system, "nx2:vi2"} {}
+    ~FrameWaitSession() override {
+        context.CloseEvent(event);
+    }
+    Result HandleSyncRequest(Kernel::KServerSession&, Service::HLERequestContext&) override {
+        return ResultSuccess;
+    }
+    void FirstWait() {
+        if (!attempted) {
+            attempted = true;
+            event = context.CreateEvent("nx2:vi2 frame fence wait");
+        }
+    }
+    void CaptureHostState(Core::SaveState::HostCapture& capture) override {
+        capture.Object(event);
+        capture.Object(attempted);
+    }
+    Service::KernelHelpers::ServiceContext context;
+    Kernel::KEvent* event{};
+    bool attempted{};
+};
+
+} // Anonymous namespace
+
+TEST_CASE("Two file rewinds keep a deferred poll across GPU and play report requests",
+          "[core][savestate][session_rewind]") {
+    using namespace Core::SaveState;
+    using namespace std::chrono_literals;
+    using BSD = Service::Sockets::BSD_USA;
+    ScopedSystemTestContext environment;
+    Network::NetworkInstance network;
+    Machine machine;
+    auto& system = machine.system;
+    auto& kernel = system.Kernel();
+    auto& gate = system.SaveStates().Gate();
+    REQUIRE(gate.Start());
+
+    // Host clients use TLS address zero. Give each a page for its command and buffers.
+    using Page = std::array<u32_le, 1024>;
+    alignas(4096) Page control{}, poll{};
+    const auto client = [&](const char* name, Page& page) {
+        auto* process = MakeProcess(kernel, name);
+        auto& table = process->GetPageTable().GetImpl();
+        table.Resize(20, 12);
+        table.entries.GetAndFault(0).Store(false, Common::PageType::Memory, 1,
+                                           reinterpret_cast<uintptr_t>(page.data()));
+        process->GetMemory().SetCurrentPageTable(*process);
+        return MakeHostThread(system, process);
+    };
+    auto* am = client("am", control);
+    auto* caller = client("poll", poll);
+    kernel.SetCurrentEmuThread(am);
+    SCOPE_EXIT {
+        machine.Enter();
+        am->Close(kernel);
+        caller->Close(kernel);
+    };
+    auto& memory = am->GetOwnerProcess()->GetMemory();
+    std::vector<Kernel::KClientSession*> clients;
+    auto server = std::make_unique<Service::ServerManager>(system);
+    SCOPE_EXIT {
+        if (server) {
+            // Setup failed before RunServer took ownership.
+            server->SkipLoop();
+            for (auto* session : clients) {
+                session->Close(kernel);
+            }
+            gate.Stop();
+        }
+    };
+    auto* loop = server.get();
+    auto bsd = std::make_shared<BSD>(system, "bsd:s", false,
+                                     BSD::CreateSelectNotifier(system, *server));
+    auto gpu = std::make_shared<Service::INx2GpuSession>(system);
+    auto prepo = Service::PlayReport::CreateService("prepo:u", system);
+    const auto connect = [&](Service::SessionRequestHandlerPtr handler) {
+        auto manager = std::make_shared<Service::SessionRequestManager>(kernel, *server);
+        manager->SetSessionHandler(std::move(handler));
+        Kernel::KScopedResourceReservation reservation{
+            kernel, am->GetOwnerProcess(), Kernel::LimitableResource::SessionCountMax};
+        REQUIRE(reservation.Succeeded());
+        auto* session = Kernel::KSession::Create(kernel);
+        REQUIRE(session);
+        session->Initialize(kernel, nullptr, 0);
+        Kernel::KSession::Register(kernel, session);
+        reservation.Commit();
+        clients.push_back(&session->GetClientSession());
+        REQUIRE(server->RegisterSession(&session->GetServerSession(), manager).IsSuccess());
+        return manager;
+    };
+    auto socket = connect(bsd);
+    auto writer = connect(bsd);
+    auto graphics = connect(gpu);
+    auto display = std::make_shared<FrameWaitSession>(system);
+    connect(display);
+    auto gsv = std::make_shared<Service::INx2GraphicsSystemSession>(system);
+    auto exchange = connect(gsv);
+    auto reports = connect(prepo);
+    reports->ConvertToDomain();
+    auto serving = kernel.RunOnHostCoreThread("serve", [&] { kernel.RunServer(std::move(server)); });
+    Kernel::KThreadQueue poll_queue{kernel};
+    SCOPE_EXIT {
+        gate.Open();
+        for (auto* session : clients) {
+            session->Close(kernel);
+        }
+        gate.Stop();
+        kernel.CloseServices();
+    };
+
+    const auto message = [](Page& words, u32 command, u32 arg, u32 timeout = 0) {
+        IPC::CommandHeader header{};
+        header.type.Assign(IPC::CommandType::Request);
+        header.num_buf_a_descriptors.Assign(1);
+        header.num_buf_b_descriptors.Assign(1);
+        header.data_size.Assign(8);
+        std::memcpy(words.data(), &header, sizeof(header));
+        IPC::BufferDescriptorABW buffer{};
+        buffer.size_bits_0_31 = 8;
+        buffer.address_bits_0_31 = 0x400;
+        std::memcpy(words.data() + 2, &buffer, sizeof(buffer));
+        buffer.address_bits_0_31 = 0x500;
+        std::memcpy(words.data() + 5, &buffer, sizeof(buffer));
+        words[8] = 0x49434653;
+        words[10] = command;
+        words[12] = arg;
+        words[13] = timeout;
+    };
+    const auto call = [&](u32 command, u32 arg) {
+        control.fill(0);
+        message(control, command, arg);
+        control[0x400 / 4] = 1;
+        Service::HLERequestContext ctx{kernel, memory, nullptr, am};
+        ctx.SetSessionRequestManager(writer);
+        REQUIRE(ctx.PopulateFromIncomingCommandBuffer(control.data()).IsSuccess());
+        bsd->InvokeRequest(ctx);
+        return ctx.CommandBuffer()[8];
+    };
+    const u32 fd = call(31, 6);
+    REQUIRE(fd == 0);
+    const auto pending = [&] {
+        bool deferred = false;
+        loop->ForEachSession([&](const auto& view) {
+            if (view.manager == socket && view.deferred) {
+                deferred = true;
+            }
+        });
+        return deferred;
+    };
+    const auto begin_poll = [&] {
+        poll.fill(0);
+        message(poll, 6, 1, 0xffffffff);
+        poll[0x400 / 4] = fd;
+        poll[0x400 / 4 + 1] = 1;
+        // Submit under the scheduler lock so the dummy caller does not park a
+        // host condition variable in the slab. Give it a queue that outlives
+        // the call before letting the server receive the message.
+        std::vector<std::string> blocked;
+        REQUIRE(gate.Close(5s, blocked));
+        kernel.SetCurrentEmuThread(caller);
+        {
+            Kernel::KScopedSchedulerLock lock{kernel};
+            (void)clients.front()->SendSyncRequest(kernel, 0, 0);
+            caller->ClearWaitQueue();
+            caller->SetState(kernel, Kernel::ThreadState::Runnable);
+        }
+        kernel.SetCurrentEmuThread(am);
+        {
+            Kernel::KScopedSchedulerLock lock{kernel};
+            caller->BeginWait(kernel, &poll_queue);
+        }
+        gate.Open();
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        for (;;) {
+            // The census reads the active IPC context only while its server is held.
+            std::vector<std::string> missing;
+            REQUIRE(gate.Close(5s, missing));
+            const bool ready = pending();
+            gate.Open();
+            if (ready) {
+                break;
+            }
+            REQUIRE(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::sleep_for(1ms);
+        }
+    };
+    const auto finish_poll = [&] {
+        REQUIRE(call(24, fd) == 8);
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        for (;;) {
+            {
+                Kernel::KScopedSchedulerLock lock{kernel};
+                if (caller->GetState() == Kernel::ThreadState::Runnable) {
+                    break;
+                }
+            }
+            REQUIRE(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::sleep_for(1ms);
+        }
+        REQUIRE(caller->GetWaitResult().IsSuccess());
+        REQUIRE((poll[0x500 / 4 + 1] >> 16) == 1);
+    };
+    begin_poll();
+    const auto report = [&] {
+        control.fill(0);
+        IPC::CommandHeader header{};
+        header.type.Assign(IPC::CommandType::Request);
+        header.data_size.Assign(16);
+        std::memcpy(control.data(), &header, sizeof(header));
+        IPC::DomainMessageHeader domain{};
+        domain.command.Assign(IPC::DomainMessageHeader::CommandType::SendMessage);
+        domain.size.Assign(16);
+        domain.object_id = 1;
+        std::memcpy(control.data() + 4, &domain, sizeof(domain));
+        control[8] = 0x49434653;
+        control[10] = 10500;
+        Service::HLERequestContext ctx{kernel, memory, nullptr, am};
+        ctx.SetSessionRequestManager(reports);
+        REQUIRE(ctx.PopulateFromIncomingCommandBuffer(control.data()).IsSuccess());
+        prepo->InvokeRequest(ctx);
+        REQUIRE(ctx.WriteToOutgoingCommandBuffer().IsSuccess());
+        REQUIRE(ctx.CommandBuffer()[4] == 1);
+        reports->CloseDomainHandler(reports->DomainHandlerCount() - 1);
+    };
+    const auto start = [&](u32 id) {
+        control.fill(0);
+        IPC::CommandHeader header{};
+        header.type.Assign(static_cast<IPC::CommandType>(
+            static_cast<u32>(IPC::CommandType::TIPC_CommandRegion) + 21));
+        header.data_size.Assign(1);
+        std::memcpy(control.data(), &header, sizeof(header));
+        control[2] = id;
+        Service::HLERequestContext ctx{kernel, memory, nullptr, am};
+        ctx.SetSessionRequestManager(graphics);
+        REQUIRE(ctx.PopulateFromIncomingCommandBuffer(control.data()).IsSuccess());
+        gpu->InvokeRequestTipc(ctx);
+    };
+    const auto attach = [&] {
+        // TIPC 204 returns the event pair even without transfer memory.
+        control.fill(0);
+        IPC::CommandHeader header{};
+        header.type.Assign(static_cast<IPC::CommandType>(
+            static_cast<u32>(IPC::CommandType::TIPC_CommandRegion) + 204));
+        header.data_size.Assign(2);
+        std::memcpy(control.data(), &header, sizeof(header));
+        Service::HLERequestContext ctx{kernel, memory, nullptr, am};
+        ctx.SetSessionRequestManager(exchange);
+        REQUIRE(ctx.PopulateFromIncomingCommandBuffer(control.data()).IsSuccess());
+        gsv->InvokeRequestTipc(ctx);
+    };
+    const auto stop = [&] {
+        std::vector<std::string> missing;
+        REQUIRE(gate.Close(5s, missing));
+        REQUIRE(pending());
+    };
+    for (int i = 0; i < 4; ++i) {
+        report();
+    }
+    REQUIRE(reports->DomainHandlerCount() == 5);
+    for (int pass = 0; pass < 2; ++pass) {
+        CAPTURE(pass);
+        const TestTempFile path{"session-rewind.lxstate"};
+        stop();
+        const auto count = machine.LiveEvents();
+        const auto saved = SaveKernelImageAtStop(system, path.path, 0);
+        INFO(saved.value("error", ""));
+        REQUIRE_FALSE(saved.contains("error"));
+        gate.Open();
+        if (pass == 1) {
+            // A new call with the same arguments has a different deferred context.
+            finish_poll();
+            REQUIRE(call(25, fd) == 8);
+            begin_poll();
+        }
+        for (int i = 0; i < 4; ++i) {
+            report();
+        }
+        REQUIRE(reports->DomainHandlerCount() == 9);
+        start(3);
+        start(4);
+        display->FirstWait();
+        REQUIRE(display->event);
+        if (pass == 1) {
+            attach();
+        }
+        stop();
+        const auto with_events = count + (pass == 0 ? 3 : 5);
+        const TestTempFile later{"session-events.lxstate"};
+        if (pass == 1) {
+            REQUIRE_FALSE(SaveKernelImageAtStop(system, later.path, 0).contains("error"));
+        }
+        REQUIRE(machine.LiveEvents() == with_events);
+        std::string error;
+        const auto image = ReadKernelImage(path.path, error);
+        REQUIRE(image);
+        PreparedHostState prepared;
+        const auto checked = LoadKernelImageAtStop(system, *image, 0, nullptr, true, nullptr,
+                                                    {}, &prepared);
+        INFO(checked.dump());
+        REQUIRE(checked.value("checked", false));
+        REQUIRE(machine.LiveEvents() == with_events);
+        // PlanThreads supplies a fresh queue for a guest caller.
+        REQUIRE(caller->GetWaitQueueForLoad() == &poll_queue);
+        if (pass == 0) {
+            const auto fail = [](const auto&) { throw std::runtime_error("stack preparation"); };
+            REQUIRE_THROWS_AS(
+                LoadKernelImageAtStop(system, *image, 0, nullptr, false, nullptr, fail, &prepared),
+                std::runtime_error);
+            REQUIRE(machine.LiveEvents() == with_events);
+            REQUIRE(display->event);
+            REQUIRE(display->attempted);
+            REQUIRE(reports->DomainHandlerCount() == 9);
+            REQUIRE(caller->GetWaitQueueForLoad() == &poll_queue);
+        }
+        const auto loaded = LoadKernelImageAtStop(
+            system, *image, 0, nullptr, false, nullptr,
+            [&](const auto&) { caller->SetWaitQueueAfterLoad(&poll_queue); }, &prepared);
+        INFO(loaded.value("error", ""));
+        REQUIRE_FALSE(loaded.contains("error"));
+        CHECK(machine.LiveEvents() == count);
+        CHECK_FALSE(display->event);
+        CHECK_FALSE(display->attempted);
+        CHECK(reports->DomainHandlerCount() == 5);
+        CHECK(pending());
+        if (pass == 1) {
+            const auto forward = ReadKernelImage(later.path, error);
+            REQUIRE(forward);
+            const auto restored = LoadKernelImageAtStop(
+                system, *forward, 0, nullptr, false, nullptr,
+                [&](const auto&) { caller->SetWaitQueueAfterLoad(&poll_queue); });
+            INFO(restored.value("error", ""));
+            REQUIRE_FALSE(restored.contains("error"));
+            REQUIRE(display->event);
+            REQUIRE(display->attempted);
+            CHECK(machine.LiveEvents() == with_events);
+            CHECK(reports->DomainHandlerCount() == 9);
+        }
+        gate.Open();
+    }
+    finish_poll();
+    CHECK(call(26, fd) == 0);
 }

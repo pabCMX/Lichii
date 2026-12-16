@@ -52,10 +52,12 @@ public:
     ServiceGate& operator=(const ServiceGate&) = delete;
 
     /// Makes the kernel event that guest-core service threads wait on. After the kernel is up.
-    void Start();
+    bool Start();
     /// Opens the gate and frees the event. Before the services close. If a thread still holds
     /// at the gate after 500 ms, the event stays for the kernel to free with its other objects.
     void Stop();
+    /// After the kernel shut down: a guest-core loop thread can end with no LeaveLoop.
+    void Reset();
 
     // Service loop side.
 
@@ -121,6 +123,8 @@ private:
     void Hold();
     void BeginWork();
     void EndWork();
+    /// The end of Stop, with the lock held.
+    void Finish(std::unique_lock<std::mutex>& lock);
 
     System& system;
     std::atomic<bool> closed{};

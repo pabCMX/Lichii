@@ -6,11 +6,16 @@
 #pragma once
 
 #include <span>
+#include <string_view>
 #include <vector>
 
 #include "common/common_types.h"
 #include "core/hle/service/nvdrv/core/container.h"
 #include "core/hle/service/nvdrv/nvdata.h"
+
+namespace Tegra {
+class MemoryManager;
+}
 
 namespace Core {
 class System;
@@ -33,9 +38,15 @@ public:
     explicit nvdevice(Core::System& system_) : system{system_} {}
     virtual ~nvdevice() = default;
 
+    virtual std::string_view DeviceName() const = 0;
+
     /// A save state calls it at a stop point: a device with host-side state that a
     /// load must put back gives that state to the capture (core/savestate/host_capture.h).
     virtual void CaptureHostState(Core::SaveState::HostCapture&) {}
+
+    virtual Tegra::MemoryManager* AddressSpaceAtStop() const {
+        return nullptr;
+    }
 
     /**
      * Handles an ioctl1 request.

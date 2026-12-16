@@ -8,6 +8,10 @@
 #include "common/common_types.h"
 #include "common/scratch_buffer.h"
 
+namespace VideoCommon::GpuTrace {
+struct StateAccess;
+}
+
 namespace Tegra {
 class MemoryManager;
 }
@@ -68,6 +72,8 @@ struct WrittenRange {
 [[nodiscard]] WrittenRange UploadedRange(const Registers& regs, bool is_linear);
 
 class State {
+    friend struct ::VideoCommon::GpuTrace::StateAccess;
+
 public:
     explicit State(MemoryManager& memory_manager_, Registers& regs_);
     ~State();

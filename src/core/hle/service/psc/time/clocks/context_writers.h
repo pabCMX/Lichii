@@ -32,6 +32,7 @@ public:
     virtual Result Write(const SystemClockContext& context) = 0;
     void SignalAllNodes(Kernel::KernelCore& kernel);
     void Link(OperationEvent& operation_event);
+    void Unlink(OperationEvent& operation_event);
 
 private:
     OperationEventList m_operation_events;

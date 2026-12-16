@@ -11,6 +11,11 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#elif defined(__APPLE__)
+#include <dlfcn.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <mach-o/loader.h>
 #else
 #include <fstream>
 #include <sstream>
@@ -53,6 +58,55 @@ public:
             end += info.RegionSize;
         }
         exe_size = end - exe_base;
+#elif defined(__APPLE__)
+        Dl_info info{};
+        if (!dladdr(reinterpret_cast<void*>(inside), &info) || !info.dli_fbase) {
+            return;
+        }
+        // The loaded header is at the start of __TEXT. The segment addresses omit the slide.
+        const auto* header = static_cast<const mach_header_64*>(info.dli_fbase);
+        if (header->magic != MH_MAGIC_64) {
+            return;
+        }
+        const auto* command = reinterpret_cast<const load_command*>(header + 1);
+        u64 text = 0, end = 0;
+        for (u32 i = 0; i < header->ncmds; ++i) {
+            if (command->cmd == LC_SEGMENT_64) {
+                const auto* segment = reinterpret_cast<const segment_command_64*>(command);
+                if (std::strncmp(segment->segname, SEG_TEXT, sizeof(segment->segname)) == 0) {
+                    text = segment->vmaddr;
+                }
+                end = (std::max<u64>)(end, segment->vmaddr + segment->vmsize);
+            }
+            command = reinterpret_cast<const load_command*>(
+                reinterpret_cast<const u8*>(command) + command->cmdsize);
+        }
+        exe_base = reinterpret_cast<u64>(header);
+        if (end <= text || inside - exe_base >= end - text) {
+            return;
+        }
+        exe_size = end - text;
+        mach_vm_address_t address = 0;
+        mach_vm_size_t size = 0;
+        for (;;) {
+            vm_region_basic_info_data_64_t region{};
+            mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+            mach_port_t object = MACH_PORT_NULL;
+            const auto status = mach_vm_region(mach_task_self(), &address, &size,
+                                               VM_REGION_BASIC_INFO_64,
+                                               reinterpret_cast<vm_region_info_t>(&region),
+                                               &count, &object);
+            if (object != MACH_PORT_NULL) {
+                mach_port_deallocate(mach_task_self(), object);
+            }
+            if (status != KERN_SUCCESS || !size || address + size <= address) {
+                break;
+            }
+            if (region.protection != VM_PROT_NONE) {
+                regions.push_back({address, address + size, {}});
+            }
+            address += size;
+        }
 #else
         std::ifstream maps{"/proc/self/maps"};
         std::string line;
@@ -265,8 +319,8 @@ NamedAnchors HostAnchorsAtStop(System& system, const Common::SaveState::GuestRan
     }
     const size_t kernel_blocks = visitor.blocks.size();
     // The blocks of the services, for example the work buffer of the audio renderer, which
-    // the renderer's own object points into. A machine with no game has no services.
-    if (system.IsPoweredOn()) {
+    // the renderer's own object points into.
+    {
         HostCapture capture{visitor};
         CaptureServices(system, capture);
     }

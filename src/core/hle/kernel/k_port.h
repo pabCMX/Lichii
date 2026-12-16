@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <cstddef>
+
 #include <string>
 
 #include "common/common_types.h"
@@ -42,6 +44,10 @@ public:
 
     Result EnqueueSession(KernelCore& kernel, KServerSession* session);
     Result EnqueueSession(KernelCore& kernel, KLightServerSession* session);
+
+    static constexpr bool IsWaitObjectOffset(size_t offset) {
+        return offset == offsetof(KPort, m_client) || offset == offsetof(KPort, m_server);
+    }
 
     KClientPort& GetClientPort() {
         return m_client;

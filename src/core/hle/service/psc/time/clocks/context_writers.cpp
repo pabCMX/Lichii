@@ -20,6 +20,13 @@ void ContextWriter::Link(OperationEvent& operation_event) {
     m_operation_events.push_back(operation_event);
 }
 
+void ContextWriter::Unlink(OperationEvent& operation_event) {
+    std::scoped_lock l{m_mutex};
+    if (operation_event.IsLinked()) {
+        m_operation_events.erase(m_operation_events.iterator_to(operation_event));
+    }
+}
+
 LocalSystemClockContextWriter::LocalSystemClockContextWriter(Core::System& system,
                                                              SharedMemory& shared_memory)
     : m_system{system}, m_shared_memory{shared_memory} {}

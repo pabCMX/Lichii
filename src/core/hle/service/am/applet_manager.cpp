@@ -279,11 +279,13 @@ void AppletManager::RequestExit() {
 void AppletManager::OperationModeChanged() {
     std::scoped_lock lk{m_lock};
     const bool docked = Settings::IsDockedMode();
-    if (!m_window_system || docked == m_docked) {
+    if (docked == m_docked) {
         return;
     }
     m_docked = docked;
-    m_window_system->OnOperationModeChanged();
+    if (m_window_system) {
+        m_window_system->OnOperationModeChanged();
+    }
 }
 
 void AppletManager::PressHomeButton() {

@@ -196,6 +196,7 @@ public:
     template <typename F>
     void ForEachHostMember(F&& each) {
         each(std::addressof(m_arm_interfaces), sizeof(m_arm_interfaces));
+        each(std::addressof(m_watchpoints), sizeof(m_watchpoints));
         each(std::addressof(m_debug_page_refcounts), sizeof(m_debug_page_refcounts));
         each(std::addressof(m_exclusive_monitor), sizeof(m_exclusive_monitor));
         each(std::addressof(m_memory), sizeof(m_memory));

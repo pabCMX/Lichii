@@ -57,6 +57,10 @@ public:
 
     void SetSupportedNpadStyleSet(Core::HID::NpadStyleSet style_set);
     Core::HID::NpadStyleSet GetSupportedNpadStyleSet() const;
+    void RestoreSupportedStyles(Core::HID::NpadStyleSet styles, bool set) {
+        supported_npad_style_set = styles;
+        status.is_supported_styleset_set.Assign(set);
+    }
     bool IsNpadStyleIndexSupported(Core::HID::NpadStyleIndex style_index) const;
 
     void SetLrAssignmentMode(bool is_enabled);

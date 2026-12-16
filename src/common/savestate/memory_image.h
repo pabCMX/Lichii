@@ -9,6 +9,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "common/common_types.h"
@@ -82,6 +83,13 @@ struct MemoryImageStats {
     u64 read_bytes{};            ///< Bytes read from the store
 };
 
+/// Flush a state file or the entries of a POSIX state directory.
+[[nodiscard]] bool SyncStatePath(const std::filesystem::path& path);
+
+/// Windows writes the move through. On POSIX the caller syncs the parent after both moves.
+void RenameStateFolder(const std::filesystem::path& from, const std::filesystem::path& to,
+                       std::error_code& error);
+
 /// A save's new content: in the store's files, but not yet safe on the disk, and with no slot
 /// table. It holds the store's lock from PrepareMemoryImage (or WriteMemoryImage) to Settle(),
 /// which tells the store that the caller has put the slot table where it stays: a cleanup can
@@ -119,9 +127,10 @@ public:
     /// The ranges and the table stay valid for this load while the store is locked.
     [[nodiscard]] std::optional<std::span<const MemoryRange>> ReadRanges(u64 memory_size,
                                                                         std::string& error);
+    /// Leave the page-aligned range `keep` untouched when another image restores it.
     [[nodiscard]] bool Restore(u8* base, u64 memory_size, MemoryImageStats& stats,
                                std::string& error, std::vector<MemoryRange>* restored = nullptr,
-                               Progress* progress = nullptr);
+                               Progress* progress = nullptr, MemoryRange keep = {});
 
     MemoryStoreLock(const MemoryStoreLock&) = delete;
     MemoryStoreLock& operator=(const MemoryStoreLock&) = delete;
@@ -205,8 +214,7 @@ private:
                                       Progress* progress = nullptr);
 
 /// Builds the index of the store in `store_root` on its own host thread, once, so that the
-/// first save of a game does not build it in its stop. It does nothing when the folder has no
-/// store.
+/// first save of a game does not build it in its stop. Releases idle stores of other games.
 void PrepareMemoryStoreLater(const std::filesystem::path& store_root);
 
 /// Starts a cleanup of the store in `store_root` on its own host thread, for example after a
@@ -218,6 +226,7 @@ void CleanUpMemoryStoreLater(const std::filesystem::path& store_root);
 /// process would find the files.
 bool CleanUpMemoryStoreNow(const std::filesystem::path& store_root);
 void ForgetMemoryStores();
+bool HasMemoryStoreForTests(const std::filesystem::path& store_root);
 
 /// Runs `pass` on a separate thread and `here` on this thread. Waits for both before rethrowing
 /// any exception, with priority given to `here`. If the thread cannot start, this thread runs

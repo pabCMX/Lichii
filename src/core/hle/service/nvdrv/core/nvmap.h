@@ -177,6 +177,7 @@ public:
      */
     [[nodiscard]] std::vector<std::shared_ptr<Handle>> UnmapAllHandles(
         NvCore::SessionId session_id);
+    void CapturePins(Core::SaveState::HostCapture& capture);
 
 private:
     std::list<std::shared_ptr<Handle>> unmap_queue{};

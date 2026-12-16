@@ -49,14 +49,22 @@ public:
     explicit Cursor(std::span<const u8> bytes_) : bytes{bytes_} {}
 
     template <typename T>
-    bool Get(T& value) {
+    bool Get(T& value, bool copy = true) {
         static_assert(std::is_trivially_copyable_v<T>);
         if (bytes.size() - offset < sizeof(T)) {
             return false;
         }
-        std::memcpy(&value, bytes.data() + offset, sizeof(T));
+        if (copy) {
+            std::memcpy(&value, bytes.data() + offset, sizeof(T));
+        }
         offset += sizeof(T);
         return true;
+    }
+
+    std::span<const u8> Take(size_t size) {
+        const auto result = bytes.subspan(offset, size);
+        offset += size;
+        return result;
     }
 
     [[nodiscard]] bool Done() const {
@@ -79,6 +87,17 @@ void Emit(Writer& writer, StateKind kind, s32 channel, const Bytes& bytes) {
     writer.Write(RecordType::State, parts);
 }
 
+// As many pending bytes per engine as one channel can keep in command list copies.
+constexpr u32 MaxUploadBytes = 16U << 20;
+
+struct UploadHeader {
+    u32 size;
+    u32 written;
+    u32 flushed;
+    u32 received;
+    u32 linear;
+};
+
 struct MacroEngineState {
     std::array<u32, 0x8000> code;
     u32 write_offset;
@@ -93,10 +112,13 @@ void PutMacroEngine(Bytes& bytes, const Tegra::MacroEngine& engine) {
     bytes.Put(state);
 }
 
-bool GetMacroEngine(Cursor& cursor, Tegra::MacroEngine& engine) {
+bool GetMacroEngine(Cursor& cursor, Tegra::MacroEngine& engine, bool apply) {
     MacroEngineState state{};
     if (!cursor.Get(state)) {
         return false;
+    }
+    if (!apply) {
+        return true;
     }
     engine.native_code = state.code;
     engine.native_write_offset = state.write_offset;
@@ -132,8 +154,8 @@ void PutRegs(Writer& writer, StateKind kind, s32 channel, const Regs& regs) {
 }
 
 template <typename Regs>
-bool GetRegs(Cursor& cursor, Regs& regs) {
-    return cursor.Get(regs) && cursor.Done();
+bool GetRegs(Cursor& cursor, Regs& regs, bool apply) {
+    return cursor.Get(regs, apply) && cursor.Done();
 }
 } // Anonymous namespace
 
@@ -142,6 +164,34 @@ AddressSpaceRecord StateAccess::AddressSpace(const Tegra::MemoryManager& memory_
             static_cast<u32>(memory_manager.address_space_bits), memory_manager.split_address,
             static_cast<u32>(memory_manager.big_page_bits),
             static_cast<u32>(memory_manager.page_bits)};
+}
+
+bool StateAccess::HasOtherPageSize(const Tegra::MemoryManager& memory, const MapLog::Entry& entry) {
+    // A small map can hide the middle of a big map in the log. Unmap clears both page tables.
+    if (entry.end > memory.address_space_size || entry.gpu_address >= entry.end) {
+        return true;
+    }
+    if (entry.big_pages && ((entry.gpu_address | entry.end) & memory.big_page_mask) != 0) {
+        return true;
+    }
+    const auto& table = entry.big_pages ? memory.entries : memory.big_entries;
+    const auto bits = entry.big_pages ? memory.page_bits : memory.big_page_bits;
+    const u64 first = entry.gpu_address >> bits;
+    const u64 last = (entry.end - 1) >> bits;
+    // Each word has 32 two-bit entries. A free entry is zero.
+    for (u64 word = first / 32; word <= last / 32; ++word) {
+        u64 mask = ~u64{};
+        if (word == first / 32) {
+            mask &= ~u64{} << (2 * (first % 32));
+        }
+        if (word == last / 32) {
+            mask &= ~u64{} >> (2 * (31 - last % 32));
+        }
+        if (table[word] & mask) {
+            return true;
+        }
+    }
+    return false;
 }
 
 std::vector<MapLog::Entry> StateAccess::Maps(const Tegra::MemoryManager& memory_manager) {
@@ -222,6 +272,26 @@ void StateAccess::CaptureChannel(Writer& writer, ChannelState& channel, bool wai
         }
         Emit(writer, StateKind::Macros, id, bytes);
     }
+    {
+        Bytes bytes;
+        for (const auto* upload :
+             {&payload.maxwell_3d.upload_state, &payload.kepler_compute.upload_state,
+              &payload.kepler_memory.upload_state}) {
+            bytes.Put(UploadHeader{upload->copy_size, upload->write_offset, upload->flushed_offset,
+                                   upload->received, upload->is_linear});
+            // A large pending upload needs its own allocation on load. Store
+            // the actual buffer length separately from the engine's byte count.
+            if (upload->flushed_offset < upload->copy_size && upload->copy_size > MaxUploadBytes) {
+                bytes.Put(static_cast<u64>(upload->inner_buffer.size()));
+            }
+            // A complete bulk upload can bypass the buffer. Only an unfinished one reads it again.
+            if (upload->flushed_offset < upload->copy_size && upload->write_offset != 0) {
+                const auto* data = upload->inner_buffer.data();
+                bytes.data.insert(bytes.data.end(), data, data + upload->write_offset);
+            }
+        }
+        Emit(writer, StateKind::Uploads, id, bytes);
+    }
     PutRegs(writer, StateKind::Fermi2D, id, payload.fermi_2d.regs);
     PutRegs(writer, StateKind::MaxwellDMA, id, payload.maxwell_dma.regs);
     PutRegs(writer, StateKind::KeplerMemory, id, payload.kepler_memory.regs);
@@ -273,8 +343,36 @@ void StateAccess::CaptureGlobals(Writer& writer, ChannelState* any_channel,
     }
 }
 
+bool StateAccess::UploadsFit(const ChannelState& channel) {
+    const auto& payload = *channel.payload;
+    for (const auto* upload :
+         {&payload.maxwell_3d.upload_state, &payload.kepler_compute.upload_state,
+          &payload.kepler_memory.upload_state}) {
+        if (upload->flushed_offset < upload->copy_size && upload->copy_size > MaxUploadBytes) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool StateAccess::HasSharedMacros(const ChannelState& channel) {
+    return channel.payload->maxwell_3d.native_macro_context != nullptr;
+}
+
+void StateAccess::PreparedChannel::PrepareUploads() {
+    for (size_t i = 0; i < uploads.size(); ++i) {
+        uploads[i].resize_destructive(upload_sizes[i]);
+        const auto prefix = upload_prefixes[i];
+        if (!prefix.empty()) {
+            std::memcpy(uploads[i].data(), prefix.data(), prefix.size());
+        }
+    }
+    upload_prefixes = {};
+}
+
 bool StateAccess::Restore(const Record& record, u32 version, ChannelState* channel,
-                          ChannelState* any_channel, Tegra::Host1x::SyncpointManager& syncpoints) {
+                          ChannelState* any_channel, Tegra::Host1x::SyncpointManager& syncpoints,
+                          bool apply, PreparedChannel* prepared, u64* upload_budget) {
     if (!HasPayload(record, sizeof(StateRecord))) {
         return false;
     }
@@ -282,7 +380,7 @@ bool StateAccess::Restore(const Record& record, u32 version, ChannelState* chann
     Cursor cursor{std::span<const u8>{record.payload}.subspan(sizeof(StateRecord))};
     const auto kind = static_cast<StateKind>(header.kind);
     const bool per_channel = (kind >= StateKind::Pusher && kind <= StateKind::KeplerMemory) ||
-                             kind == StateKind::Macros;
+                             kind == StateKind::Macros || kind == StateKind::Uploads;
     if (per_channel && (channel == nullptr || !channel->payload)) {
         LOG_ERROR(HW_GPU, "GPU trace: state for unknown channel {}", header.channel);
         return false;
@@ -293,7 +391,13 @@ bool StateAccess::Restore(const Record& record, u32 version, ChannelState* chann
         auto& pusher = payload.dma_pusher;
         u32 increment_once{};
         std::array<u32, 8> types{};
-        if (!cursor.Get(pusher.dma_state) || !cursor.Get(increment_once) || !cursor.Get(types)) {
+        Tegra::DmaPusher::DmaState dma{};
+        const auto* raw = reinterpret_cast<const u8*>(&dma);
+        if (!cursor.Get(dma) || dma.subchannel >= types.size() ||
+            !Tegra::DmaPusher::FitsCommandHeader(dma.method, dma.method_count) ||
+            raw[offsetof(decltype(dma), non_incrementing)] > 1 ||
+            raw[offsetof(decltype(dma), is_last_call)] > 1 || !cursor.Get(increment_once) ||
+            increment_once > 1 || !cursor.Get(types)) {
             return false;
         }
         if (version == 1) {
@@ -303,52 +407,124 @@ bool StateAccess::Restore(const Record& record, u32 version, ChannelState* chann
             if (!cursor.Get(semaphore)) {
                 return false;
             }
-            pusher.dma_registers.fill(0);
-            pusher.inline_to_memory_registers.fill(0);
-            std::ranges::copy(semaphore, pusher.dma_registers.begin() +
-                                             Tegra::Engines::MaxwellDMA::SemaphoreMethod);
-        } else if (!cursor.Get(pusher.dma_registers) ||
-                   !cursor.Get(pusher.inline_to_memory_registers)) {
+            if (apply) {
+                pusher.dma_registers.fill(0);
+                pusher.inline_to_memory_registers.fill(0);
+                std::ranges::copy(semaphore, pusher.dma_registers.begin() +
+                                                 Tegra::Engines::MaxwellDMA::SemaphoreMethod);
+            }
+        } else if (!cursor.Get(pusher.dma_registers, apply) ||
+                   !cursor.Get(pusher.inline_to_memory_registers, apply)) {
             return false;
-        } else {
+        } else if (apply) {
             Tegra::Engines::MaxwellDMA::SyncLegacyOrigins(pusher.dma_registers);
         }
-        if (!cursor.Get(pusher.puller.regs) || !cursor.Get(pusher.puller.bound_engines)) {
+        if (!cursor.Get(pusher.puller.regs, apply) ||
+            !cursor.Get(pusher.puller.bound_engines, apply)) {
             return false;
         }
         // A save state's channel that waits at an acquire (CaptureChannel with `waiting`).
-        std::vector<u8> waiting;
+        std::span<const u8> waiting;
         if (!cursor.Done()) {
             u64 size{};
-            if (!cursor.Get(size) || size != cursor.Remaining()) {
+            if (!cursor.Get(size) || !size || size != cursor.Remaining()) {
                 return false;
             }
-            waiting.resize(static_cast<size_t>(size));
-            for (u8& byte : waiting) {
-                if (!cursor.Get(byte)) {
-                    return false;
-                }
-            }
+            waiting = cursor.Take(size);
         }
-        pusher.dma_increment_once = increment_once != 0;
         for (u32 i = 0; i < types.size(); ++i) {
-            if (types[i] == 0) {
-                continue;
+            const auto type = types[i] ? static_cast<EngineTypes>(types[i] - 1) : EngineTypes{};
+            auto* engine = types[i] ? EngineOfType(payload, type) : nullptr;
+            if (types[i] && !engine) {
+                return false;
             }
-            const auto type = static_cast<EngineTypes>(types[i] - 1);
-            if (auto* engine = EngineOfType(payload, type)) {
+            if (apply) {
                 pusher.BindSubchannel(engine, i, type);
             }
         }
-        return waiting.empty() || pusher.RestoreWaitingState(waiting);
+        if (apply) {
+            pusher.dma_state = dma;
+            pusher.dma_increment_once = increment_once != 0;
+        }
+        return waiting.empty() ||
+               pusher.RestoreWaitingState(waiting, apply, prepared ? &prepared->wait : nullptr);
+    }
+    case StateKind::Uploads: {
+        std::array<UploadHeader, 3> headers{};
+        std::array<std::span<const u8>, 3> prefixes;
+        u64 total{};
+        for (size_t i = 0; i < headers.size(); ++i) {
+            auto& saved = headers[i];
+            // Trace replay allocates while applying the record. A state prepares the
+            // engine's full buffer before the load, and keeps only received bytes on disk.
+            if (!cursor.Get(saved) || saved.flushed > saved.written || saved.written > saved.size ||
+                saved.linear > 1) {
+                return false;
+            }
+            if (saved.flushed < saved.size && saved.size > MaxUploadBytes) {
+                u64 allocation{};
+                if (!prepared || !cursor.Get(allocation) || allocation != saved.size) {
+                    return false;
+                }
+            }
+            const u32 pending = saved.flushed < saved.size ? saved.written : 0;
+            if (pending > cursor.Remaining()) {
+                return false;
+            }
+            prefixes[i] = cursor.Take(pending);
+            if (saved.flushed < saved.size) {
+                total += saved.size;
+            }
+        }
+        if (!cursor.Done() || (upload_budget && total > *upload_budget)) {
+            return false;
+        }
+        if (upload_budget) {
+            *upload_budget -= total;
+        }
+        auto& payload = *channel->payload;
+        const std::array engines{&payload.maxwell_3d.upload_state,
+                                 &payload.kepler_compute.upload_state,
+                                 &payload.kepler_memory.upload_state};
+        for (size_t index = 0; index < engines.size(); ++index) {
+            auto* upload = engines[index];
+            const auto& saved = headers[index];
+            const auto data = prefixes[index];
+            const u32 size = saved.flushed < saved.size ? saved.size : 0;
+            if (prepared && apply) {
+                upload->inner_buffer.swap(prepared->uploads[index]);
+            } else if (prepared && upload_budget) {
+                prepared->upload_sizes[index] = size;
+                prepared->upload_prefixes[index] = data;
+            } else if (prepared || apply) {
+                auto& buffer = prepared ? prepared->uploads[index] : upload->inner_buffer;
+                buffer.resize_destructive(size);
+                if (!data.empty()) {
+                    std::memcpy(buffer.data(), data.data(), data.size());
+                }
+            }
+            if (!apply) {
+                continue;
+            }
+            upload->copy_size = saved.size;
+            upload->write_offset = saved.written;
+            upload->flushed_offset = saved.flushed;
+            upload->received = saved.received;
+            upload->is_linear = saved.linear != 0;
+        }
+        return true;
     }
     case StateKind::Maxwell3D: {
         auto& maxwell = channel->payload->maxwell_3d;
         u32 execute_on{};
-        if (!cursor.Get(maxwell.regs) || !cursor.Get(maxwell.shadow_state) ||
-            !cursor.Get(maxwell.state) || !cursor.Get(maxwell.root_tables) ||
-            !cursor.Get(maxwell.native_data_ram) || !cursor.Get(execute_on) || !cursor.Done()) {
+        if (!cursor.Get(maxwell.regs, apply) || !cursor.Get(maxwell.shadow_state, apply) ||
+            !cursor.Get(maxwell.state, apply) || !cursor.Get(maxwell.root_tables, apply) ||
+            !cursor.Get(maxwell.native_data_ram, apply) || !cursor.Get(execute_on) ||
+            !cursor.Done()) {
             return false;
+        }
+        if (!apply) {
+            return true;
         }
         maxwell.execute_on = execute_on != 0;
         maxwell.dirty.flags.set();
@@ -357,10 +533,13 @@ bool StateAccess::Restore(const Record& record, u32 version, ChannelState* chann
     case StateKind::KeplerCompute: {
         auto& compute = channel->payload->kepler_compute;
         u32 uploaded{};
-        if (!cursor.Get(compute.regs) || !cursor.Get(compute.launch_description) ||
-            !cursor.Get(compute.native_registers) || !cursor.Get(uploaded) ||
-            !cursor.Get(compute.native_bind_pointer) || !cursor.Done()) {
+        if (!cursor.Get(compute.regs, apply) || !cursor.Get(compute.launch_description, apply) ||
+            !cursor.Get(compute.native_registers, apply) || !cursor.Get(uploaded) ||
+            !cursor.Get(compute.native_bind_pointer, apply) || !cursor.Done()) {
             return false;
+        }
+        if (!apply) {
+            return true;
         }
         if ((uploaded & 4U) != 0) {
             compute.native_compute_uploaded = (uploaded & 1U) != 0;
@@ -381,18 +560,24 @@ bool StateAccess::Restore(const Record& record, u32 version, ChannelState* chann
     }
     case StateKind::Macros: {
         auto& maxwell = channel->payload->maxwell_3d;
-        if (!cursor.Get(maxwell.macro_positions)) {
+        if (!cursor.Get(maxwell.macro_positions, apply)) {
             return false;
         }
         auto& engine = maxwell.macro_engine;
-        engine.macro_cache.clear();
-        engine.uploaded_macro_code.clear();
+        if (apply) {
+            engine.macro_cache.clear();
+            engine.uploaded_macro_code.clear();
+        }
         while (!cursor.Done()) {
             u32 method{};
             u32 size{};
             if (!cursor.Get(method) || !cursor.Get(size) ||
                 size > cursor.Remaining() / sizeof(u32)) {
                 return false;
+            }
+            if (!apply) {
+                cursor.Take(size * sizeof(u32));
+                continue;
             }
             auto& code = engine.uploaded_macro_code[method];
             code.resize(size);
@@ -406,8 +591,11 @@ bool StateAccess::Restore(const Record& record, u32 version, ChannelState* chann
     }
     case StateKind::Fermi2D: {
         auto& fermi = channel->payload->fermi_2d;
-        if (!GetRegs(cursor, fermi.regs)) {
+        if (!GetRegs(cursor, fermi.regs, apply)) {
             return false;
+        }
+        if (!apply) {
+            return true;
         }
         // The pusher's copy of the destination surface registers (DmaPusher::ShadowEngineMethod).
         auto& copy = channel->payload->dma_pusher.fermi2d_dst_registers;
@@ -416,14 +604,16 @@ bool StateAccess::Restore(const Record& record, u32 version, ChannelState* chann
         return true;
     }
     case StateKind::MaxwellDMA:
-        if (!GetRegs(cursor, channel->payload->maxwell_dma.regs)) {
+        if (!GetRegs(cursor, channel->payload->maxwell_dma.regs, apply)) {
             return false;
         }
-        Tegra::Engines::MaxwellDMA::SyncLegacyOrigins(
-            channel->payload->maxwell_dma.regs.reg_array);
+        if (apply) {
+            Tegra::Engines::MaxwellDMA::SyncLegacyOrigins(
+                channel->payload->maxwell_dma.regs.reg_array);
+        }
         return true;
     case StateKind::KeplerMemory:
-        return GetRegs(cursor, channel->payload->kepler_memory.regs);
+        return GetRegs(cursor, channel->payload->kepler_memory.regs, apply);
     case StateKind::MacroContext: {
         if (any_channel == nullptr || !any_channel->payload) {
             return false;
@@ -433,13 +623,16 @@ bool StateAccess::Restore(const Record& record, u32 version, ChannelState* chann
             LOG_ERROR(HW_GPU, "GPU trace: the trace has Switch 2 macros, the replay's channels don't");
             return false;
         }
-        return GetMacroEngine(cursor, context->engine) && cursor.Get(context->positions) &&
-               GetMacroEngine(cursor, context->compute_engine) &&
-               cursor.Get(context->compute_positions) && cursor.Done();
+        return GetMacroEngine(cursor, context->engine, apply) &&
+               cursor.Get(context->positions, apply) &&
+               GetMacroEngine(cursor, context->compute_engine, apply) &&
+               cursor.Get(context->compute_positions, apply) && cursor.Done();
     }
     case StateKind::QmdStates: {
         auto& states = Tegra::NativeQmdScheduler::shared_states;
-        states.clear();
+        if (apply) {
+            states.clear();
+        }
         while (!cursor.Done()) {
             Tegra::NativeQmdScheduler::Address address{};
             Tegra::NativeQmdScheduler::State state{};
@@ -449,7 +642,9 @@ bool StateAccess::Restore(const Record& record, u32 version, ChannelState* chann
                 !cursor.Get(state)) {
                 return false;
             }
-            states.insert_or_assign(address, state);
+            if (apply) {
+                states.insert_or_assign(address, state);
+            }
         }
         return true;
     }
@@ -460,11 +655,17 @@ bool StateAccess::Restore(const Record& record, u32 version, ChannelState* chann
             if (!cursor.Get(guest) || !cursor.Get(host)) {
                 return false;
             }
+            if (!apply) {
+                continue;
+            }
             syncpoints.syncpoints_guest[i].store(guest, std::memory_order_release);
             syncpoints.syncpoints_host[i].store(host, std::memory_order_release);
         }
         return cursor.Done();
     case StateKind::SemaphoreRegions:
+        if (!apply) {
+            return cursor.Remaining() % sizeof(u64) == 0;
+        }
         Tegra::Nx2ClearSemaphoreRegions();
         while (!cursor.Done()) {
             u64 start{};
@@ -475,6 +676,7 @@ bool StateAccess::Restore(const Record& record, u32 version, ChannelState* chann
         }
         return true;
     case StateKind::NativeOrderPages:
+    case StateKind::SamplesCounter:
         return true;
     case StateKind::DirectReleaseWords: {
         std::vector<u64> words;
@@ -485,7 +687,9 @@ bool StateAccess::Restore(const Record& record, u32 version, ChannelState* chann
             }
             words.push_back(word);
         }
-        Tegra::Nx2DirectReleaseWords::Get().Load(words);
+        if (apply) {
+            Tegra::Nx2DirectReleaseWords::Get().Load(words);
+        }
         return true;
     }
     }

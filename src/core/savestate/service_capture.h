@@ -4,6 +4,7 @@
 #pragma once
 
 #include <functional>
+#include <map>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -16,6 +17,7 @@ class System;
 }
 
 namespace Service {
+class HLERequestContext;
 class SessionRequestHandler;
 class SessionRequestManager;
 } // namespace Service
@@ -28,6 +30,17 @@ class HostCapture;
 /// counters, and what the service object of each session gives
 /// (SessionRequestHandler::CaptureHostState).
 void CaptureServices(System& system, HostCapture& capture);
+
+/// Each session's manager by its place, in the order of CaptureServices.
+using SessionsByPlace = std::vector<std::pair<u64, Service::SessionRequestManager*>>;
+
+using IdlePolls = std::map<u64, std::pair<u64, std::vector<u8>>>;
+using PollRestorers = std::map<u64, std::function<void(u64)>>;
+void CaptureIdlePolls(HostCapture& capture, const IdlePolls& live, const PollRestorers& sessions);
+
+void CaptureDeferredRequest(HostCapture& capture, u64 place, Service::HLERequestContext& context);
+
+void CaptureSessionModes(const SessionsByPlace& sessions, HostCapture& capture);
 
 /// An Opus decoder that a hwopus domain holds open: its session by place (the offset of the
 /// session's kernel object in the KSession slab heap, the lowest of the sessions that share
@@ -48,13 +61,15 @@ struct OpusSessionRecord {
     u32 reserved{};
 };
 
-/// Each session's manager by its place, in the order of CaptureServices.
-using SessionsByPlace = std::vector<std::pair<u64, Service::SessionRequestManager*>>;
-
 /// Makes a decoder from its setup for the domain of a hwopus session (Remake of the session's
 /// IHardwareOpusDecoderManager). Null when it cannot be made.
 using MakeOpusDecoder = std::function<std::shared_ptr<Service::SessionRequestHandler>(
     Service::SessionRequestManager&, const Service::Audio::IHardwareOpusDecoder::Setup&)>;
+
+/// Replace a decoder returned as the root of a moved session. A clone uses the same manager.
+void RestoreOpusRoot(Service::SessionRequestManager& manager,
+                     const Service::Audio::IHardwareOpusDecoder::Setup& setup,
+                     const MakeOpusDecoder& make);
 
 /// A load from a file keeps this machine's service objects, and the domains' objects are host
 /// objects that the file does not hold. A domain object the game held at the save and this

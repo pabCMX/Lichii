@@ -17,6 +17,7 @@
 #include "common/logging.h"
 #include "common/savestate/map_diff.h"
 #include "common/savestate/memory_image.h"
+#include "common/scope_exit.h"
 #include "core/arm/arm_interface.h"
 #include "core/arm/exclusive_monitor.h"
 #include "core/core.h"
@@ -25,6 +26,8 @@
 #include "core/hardware_properties.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/kernel.h"
+#include "core/hle/service/nvdrv/nvdrv_interface.h"
+#include "core/hle/service/sm/sm.h"
 #include "core/savestate/file_state.h"
 #include "core/savestate/guest_memory.h"
 #include "core/savestate/kernel_image.h"
@@ -38,6 +41,13 @@ namespace {
 
 using json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
+
+std::vector<Tegra::MemoryManager*> OpenGpuSpaces(System& system) {
+    if (auto nvdrv = system.ServiceManager().GetService<Service::Nvidia::NVDRV>("nvdrv", false)) {
+        return nvdrv->GetModule()->AddressSpacesAtStop();
+    }
+    return {};
+}
 
 double MsSince(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
@@ -79,23 +89,6 @@ std::filesystem::path Generation(const std::filesystem::path& folder) {
     return folder / OldName;
 }
 
-/// Runs func on the GPU thread, which the stop holds, and waits for it. An exception of func
-/// comes back to the caller: on the GPU thread it would end Lichii.
-template <typename Func>
-void OnGpuThread(StopPoint& stop, Func&& func) {
-    std::exception_ptr failed;
-    stop.OnGpuThread([&] {
-        try {
-            func();
-        } catch (...) {
-            failed = std::current_exception();
-        }
-    });
-    if (failed) {
-        std::rethrow_exception(failed);
-    }
-}
-
 /// The slab heaps of the kernel as ranges of the backing memory, at whole pages.
 std::vector<Common::SaveState::MemoryRange> SlabHeapRanges(System& system) {
     constexpr u64 Page = 4096;
@@ -131,16 +124,13 @@ json StopPartsJson(const StopReport& stop) {
             {"retry_problems", stop.retry_problems}};
 }
 
-/// StopPartsJson of a load, and the game threads that the load kept as they are
-/// (thread_rebuild.cpp, PlanThreads), by why. Each one that is not "not started or ended" runs
-/// on with the host stack of this boot (kernel_image.cpp keeps the host members of a slot that
-/// both sides have) or with none: kept_at_load_count counts those.
+/// Ended threads need no host stack. A successful load rebuilt every other thread.
 json StopAtLoadJson(const StopReport& stop, const json& threads) {
     json out = StopPartsJson(stop);
     const json kept = threads.value("kept", json::object());
     u32 count = 0;
     for (const auto& [why, number] : kept.items()) {
-        if (why != "not started or ended") {
+        if (why != "ended") {
             count += number.get<u32>();
         }
     }
@@ -149,7 +139,7 @@ json StopAtLoadJson(const StopReport& stop, const json& threads) {
     return out;
 }
 
-/// The host's side of the samples counter at the stop of a save or a load. No state holds it.
+/// The host's side of the samples counter at the stop of a save or a load.
 json SamplesCounterJson(const VideoCore::SamplesCounterState& state) {
     return {{"running", state.running},
             {"accumulating", state.accumulating},
@@ -189,7 +179,9 @@ json MapTablesToJson(const VideoCore::SaveState::MapTables& tables) {
     };
     json spaces = json::array();
     for (const auto& space : tables.spaces) {
-        spaces.push_back({{"id", space.id}, {"maps", runs(space.maps)}});
+        spaces.push_back({{"id", space.id}, {"maps", runs(space.maps)},
+                          {"big", runs(space.big)},
+                          {"kinds", space.kinds}});
     }
     return {{"device", runs(tables.device)}, {"spaces", std::move(spaces)}};
 }
@@ -197,7 +189,7 @@ json MapTablesToJson(const VideoCore::SaveState::MapTables& tables) {
 VideoCore::SaveState::MapTables MapTablesFromJson(const json& value) {
     const auto runs = [](const json& list) {
         std::vector<Common::SaveState::MapRun> out;
-        for (const json& item : list) {
+        for (const json& item : list.get_ref<const json::array_t&>()) {
             out.push_back({.address = item.at(0).get<u64>(),
                            .size = item.at(1).get<u64>(),
                            .target = item.at(2).get<u64>(),
@@ -208,8 +200,10 @@ VideoCore::SaveState::MapTables MapTablesFromJson(const json& value) {
     };
     VideoCore::SaveState::MapTables tables;
     tables.device = runs(value.at("device"));
-    for (const json& space : value.at("spaces")) {
-        tables.spaces.push_back({space.at("id").get<u32>(), runs(space.at("maps"))});
+    for (const json& space : value.at("spaces").get_ref<const json::array_t&>()) {
+        tables.spaces.push_back({space.at("id").get<u32>(), runs(space.at("maps")),
+                                 runs(space.at("big")),
+                                 space.at("kinds").get<std::vector<std::pair<u64, u32>>>()});
     }
     return tables;
 }
@@ -229,9 +223,6 @@ json SaveStateFiles(System& system, const std::filesystem::path& folder,
     const std::filesystem::path new_folder = folder / NewName;
     const StateFilePaths files = FilesOf(new_folder);
     std::error_code ec;
-    // What an earlier save left of its own generation goes first.
-    std::filesystem::remove_all(new_folder, ec);
-    std::filesystem::create_directories(new_folder, ec);
     const auto storage = [&](const std::string& what) {
         // The files of this save go. A state that the folder had stays.
         std::filesystem::remove_all(new_folder, ec);
@@ -241,6 +232,7 @@ json SaveStateFiles(System& system, const std::filesystem::path& folder,
     StopOptions options = stop_options;
     // The GPU state can be saved only at a quiet stop (StopOptions::gpu_boundary).
     options.gpu_boundary = true;
+    options.saving = true;
     json report = json::object();
     // The first save of a slot ends the pre-fill of the store: from here on the store has the
     // pages of the game as it runs.
@@ -251,7 +243,12 @@ json SaveStateFiles(System& system, const std::filesystem::path& folder,
     Common::SaveState::PendingImage memory_image;
     Common::SaveState::MemoryImageStats stats;
     if (std::string error; !Common::SaveState::PrepareMemoryImage(store_root, memory_image, error)) {
-        throw storage(fmt::format("the store of guest memory cannot be used: {}", error));
+        throw Refusal{Refusal::Kind::Storage, error};
+    }
+    // The staging folder is shared by all processes saving this slot.
+    std::filesystem::remove_all(new_folder, ec);
+    if (ec || !std::filesystem::create_directories(new_folder, ec)) {
+        throw Refusal{Refusal::Kind::Storage, "cannot prepare the new state folder"};
     }
     // The end of the stop (after_stop_ms).
     Clock::time_point after_stop;
@@ -286,7 +283,7 @@ json SaveStateFiles(System& system, const std::filesystem::path& folder,
             gpu_parts[name] = MsSince(part_start);
             part_start = Clock::now();
         };
-        OnGpuThread(stop, [&] {
+        stop.OnGpuThread([&] {
             part_done("to_gpu_thread");
             samples = VideoCore::SaveState::SamplesCounter(system);
             splits = VideoCore::SaveState::ParkedSplitsNow(system);
@@ -299,7 +296,7 @@ json SaveStateFiles(System& system, const std::filesystem::path& folder,
             part_done("flush_images");
             gpu_ok = VideoCore::SaveState::Save(system, files.gpu, error);
             part_done("gpu_file");
-            tables = VideoCore::SaveState::CurrentMaps(system);
+            tables = VideoCore::SaveState::CurrentMaps(system, OpenGpuSpaces(system));
             part_done("maps");
         });
         part_done("back");
@@ -316,7 +313,7 @@ json SaveStateFiles(System& system, const std::filesystem::path& folder,
         {
             std::ofstream file{files.gpu_maps, std::ios::binary | std::ios::trunc};
             file << MapTablesToJson(tables).dump();
-            file.flush();
+            file.close();
             if (!file.good()) {
                 throw storage("the file of the GPU map tables cannot be written");
             }
@@ -332,8 +329,7 @@ json SaveStateFiles(System& system, const std::filesystem::path& folder,
         // from that copy (BlockSnapshot): no read of the pass meets a write of the kernel
         // image. A load writes the slab heaps over that memory from the kernel image. The
         // GPU's writes to guest memory came before, in the GPU step.
-        // Threads inside a call that do not wait: a load keeps each as it is (thread_rebuild.cpp,
-        // PlanThreads). The stop's check found none, so the wait of each one ended after the
+        // The stop found no runnable caller. A wait can end after the
         // check. A suspended thread cannot wait again, so the count only grows in the stop: the
         // kernel image holds at least the count before it and at most the count after it.
         auto& kernel_core = system.Kernel();
@@ -423,21 +419,38 @@ json SaveStateFiles(System& system, const std::filesystem::path& folder,
         file_bytes += ec ? 0 : size;
     }
     report["files_mib"] = static_cast<double>(file_bytes) / (1024.0 * 1024.0);
+    // CommitMemoryImage already flushed memory.bin and the staging directory.
+    for (const auto* path : {&files.kernel, &files.gpu, &files.gpu_maps}) {
+        if (!Common::SaveState::SyncStatePath(*path)) {
+            throw storage(fmt::format("cannot sync {}", path->generic_string()));
+        }
+    }
+#ifndef _WIN32
+    if (!Common::SaveState::SyncStatePath(store_root)) {
+        throw storage(fmt::format("cannot sync {}", store_root.generic_string()));
+    }
+#endif
     // The game runs again. The new generation takes the place of the state with one rename.
     // The state that the folder had keeps the name "old" until that is done.
     const std::filesystem::path state_folder = folder / StateName;
     const std::filesystem::path old_folder = folder / OldName;
     if (std::filesystem::is_directory(state_folder, ec)) {
         std::filesystem::remove_all(old_folder, ec);
-        std::filesystem::rename(state_folder, old_folder, ec);
+        Common::SaveState::RenameStateFolder(state_folder, old_folder, ec);
         if (ec) {
             throw storage(fmt::format("the state before cannot be moved: {}", ec.message()));
         }
     }
-    std::filesystem::rename(new_folder, state_folder, ec);
+    Common::SaveState::RenameStateFolder(new_folder, state_folder, ec);
     if (ec) {
         throw storage(fmt::format("the new state cannot be put in place: {}", ec.message()));
     }
+#ifndef _WIN32
+    if (!Common::SaveState::SyncStatePath(folder)) {
+        throw Refusal{Refusal::Kind::Storage,
+                      "the new state is in place but the slot directory could not be synced"};
+    }
+#endif
     std::filesystem::remove_all(old_folder, ec);
     // The store can take out what only the old generation used.
     memory_image.Settle();
@@ -465,19 +478,34 @@ json LoadStateFiles(System& system, const std::filesystem::path& folder,
     };
     progress_step(10);
     const auto start = Clock::now();
-    const StateFilePaths files = StateFilesIn(folder);
-    if (!HasStateFiles(folder)) {
-        throw Refusal{Refusal::Kind::Storage, "the folder has no whole state"};
-    }
     StopOptions options = stop_options;
     // The GPU state can be loaded only at a quiet stop (StopOptions::gpu_boundary).
     options.gpu_boundary = true;
     // A load of a slot ends the pre-fill of the store, as a save does.
-    json prefill = system.SaveStates().Prefill().End("a load");
+    json prefill = system.SaveStates().Prefill().End("a load", true);
+    SCOPE_EXIT {
+        system.SaveStates().Prefill().Resume();
+    };
     // The store's lock comes before the stop, as in a save.
+    const StateFilePaths files = StateFilesIn(folder);
     Common::SaveState::MemoryStoreLock store_lock{files.memory};
-    if (!store_lock.Usable()) {
-        throw Refusal{Refusal::Kind::Storage, "the store of guest memory is not there or cannot be locked"};
+    if (!store_lock.Usable() || StateFilesIn(folder).memory != files.memory ||
+        !HasStateFiles(folder)) {
+        throw Refusal{Refusal::Kind::Storage, "the state is incomplete or its store is busy"};
+    }
+    std::string read_error;
+    if (!store_lock.ReadRanges(system.DeviceMemory().buffer.BackingSize(), read_error)) {
+        throw Refusal{Refusal::Kind::Storage, read_error};
+    }
+    // Check the build before stopping. The remaining checks and the restore reuse this image.
+    const auto read_start = Clock::now();
+    const auto kernel_file = ReadKernelImage(files.kernel, read_error);
+    const double kernel_read_ms = MsSince(read_start);
+    if (!kernel_file) {
+        throw Refusal{Refusal::Kind::Storage, read_error};
+    }
+    if (const auto error = kernel_file->CheckIdentity(system); !error.empty()) {
+        throw Refusal{Refusal::Kind::Changed, error};
     }
     StopPoint stop{system, system.SaveStates().Gate(), options};
     RequireQuiet(stop, "load", folder);
@@ -508,25 +536,22 @@ json LoadStateFiles(System& system, const std::filesystem::path& folder,
                       fmt::format("the file of the GPU map tables cannot be read: {}", e.what())};
     }
     step_done("fences_and_own_map");
-    // The kernel image is read one time: the check, the host map and the load use it.
-    std::string read_error;
-    const std::optional<KernelImageFile> kernel_file = ReadKernelImage(files.kernel, read_error);
-    step_done("kernel_read");
+    steps["kernel_read"] = kernel_read_ms;
+    PreparedHostState prepared;
     const json checked =
-        kernel_file ? LoadKernelImageAtStop(system, *kernel_file, stop.GuestTimeNs(), &store_lock,
-                                            true)
-                    : json{{"error", read_error}};
+        LoadKernelImageAtStop(system, *kernel_file, stop.GuestTimeNs(), &store_lock, true,
+                              nullptr, {}, &prepared);
     step_done("check");
-    // The JIT holds translations of the code that is in memory now. The hash covers the
-    // content and the address of every executable page, so an equal hash after the load means
-    // the same code at the same places, also when the state is of another boot.
-    const u64 code_before = CodeHash(game);
-    step_done("code_before");
     if (checked.contains("error")) {
         LOG_WARNING(Core, "Save state load from {}: the state does not fit: {}",
                     folder.generic_string(), checked.dump());
         throw Refusal{Refusal::Kind::Changed, checked["error"].get<std::string>()};
     }
+    // The JIT holds translations of the code that is in memory now. The hash covers the
+    // content and the address of every executable page, so an equal hash after the load means
+    // the same code at the same places, also when the state is of another boot.
+    const u64 code_before = CodeHash(game);
+    step_done("code_before");
     // The parts of the steps "plan_and_gpu_unmap" and "gpu_load", in ms.
     json part_ms = json::object();
     auto part_start = Clock::now();
@@ -539,16 +564,18 @@ json LoadStateFiles(System& system, const std::filesystem::path& folder,
         throw Refusal{Refusal::Kind::Storage,
                       file_host_map.value("error", std::string{"the state has no host map"})};
     }
-    const auto host_changed = LoadedHostMapChanges(system, own_host_map, file_host_map);
-    if (!host_changed) {
+    auto host_map = PlanHostMapRestore(system, own_host_map, file_host_map);
+    if (!host_map) {
         throw Refusal{Refusal::Kind::Changed, "the host map of the state is not usable"};
     }
     part_done("host_map_plan");
     VideoCore::SaveState::MapRestore map_restore;
     std::string gpu_refusal;
-    OnGpuThread(stop, [&] {
-        map_restore = VideoCore::SaveState::PlanMapRestore(system, tables, *host_changed);
-        gpu_refusal = VideoCore::SaveState::CheckLoad(system, files.gpu);
+    std::shared_ptr<VideoCore::SaveState::GpuSnapshot> gpu_snapshot;
+    stop.OnGpuThread([&] {
+        map_restore = VideoCore::SaveState::PlanMapRestore(system, tables, host_map->changed,
+                                                           OpenGpuSpaces(system));
+        gpu_refusal = VideoCore::SaveState::CheckLoad(system, files.gpu, &gpu_snapshot);
     });
     part_done("gpu_plan");
     if (!map_restore.refusal.empty()) {
@@ -557,31 +584,22 @@ json LoadStateFiles(System& system, const std::filesystem::path& folder,
     if (!gpu_refusal.empty()) {
         throw Refusal{Refusal::Kind::Changed, gpu_refusal};
     }
-    // The host-only state of the machine that the load replaces (a movie that plays) ends now,
-    // when nothing refuses the load any more.
     EndHostOnlyStateForLoad();
-
-    // From here on the machine changes. A step that fails leaves a game that cannot run.
-    const auto damaged = [&](const std::string& reason) {
-        stop.KeepGameSuspended();
-        LOG_CRITICAL(Core,
-                     "Save state load from {}: the load failed part way ({}). The game's state "
-                     "is damaged, so the game stays stopped.",
-                     folder.generic_string(), reason);
-        return std::runtime_error{
-            fmt::format("the load failed part way and the game stays stopped: {}", reason)};
-    };
-    bool is_damaged = false;
-    const auto damaged_once = [&](const std::string& reason) {
-        is_damaged = true;
-        return damaged(reason);
-    };
     try {
+        // From here on the machine changes. A step that fails leaves a game that cannot run:
+        // its threads stay suspended. A later load of a whole state lets it run again.
+        auto damage = SCOPE_GUARD {
+            stop.KeepGameSuspended();
+            LOG_CRITICAL(Core,
+                         "Save state load from {}: the load failed part way. The game's state is "
+                         "damaged, so the game stays stopped.",
+                         folder.generic_string());
+        };
         VideoCore::SaveState::RetiredCaches retired;
         // The samples counter as the load finds it: the count of the time before the load.
         VideoCore::SamplesCounterState samples;
         VideoCore::SaveState::ParkedSplits splits;
-        OnGpuThread(stop, [&] {
+        stop.OnGpuThread([&] {
             samples = VideoCore::SaveState::SamplesCounter(system);
             splits = VideoCore::SaveState::ParkedSplitsNow(system);
             VideoCore::SaveState::DropWaits(system);
@@ -591,31 +609,37 @@ json LoadStateFiles(System& system, const std::filesystem::path& folder,
         });
         step_done("plan_and_gpu_unmap");
         progress_step(90);
+        json threads;
+        const auto rebuild = [&](const json& lists) {
+            const auto map_start = Clock::now();
+            CommitHostMap(system, own_host_map, *host_map, [&] {
+                const auto map_time = Clock::now() - map_start;
+                step_start += map_time;
+                steps["host_map"] = std::chrono::duration<double, std::milli>(map_time).count();
+                threads = RebuildThreadsAfterLoad(system, lists);
+                if (threads.contains("problems")) {
+                    throw std::runtime_error(threads.at("problems").dump());
+                }
+            });
+        };
         json loaded = LoadKernelImageAtStop(system, *kernel_file, stop.GuestTimeNs(), &store_lock,
-                                            false, progress);
+                                            false, progress, rebuild, &prepared);
         progress_step(100);
         step_done("kernel_and_memory");
         if (loaded.contains("error")) {
-            throw damaged_once(loaded["error"].get<std::string>());
+            throw std::runtime_error(loaded["error"].get<std::string>());
         }
-        // The kernel and memory images use device memory and the backing buffer directly.
-        // Apply the saved page table and fastmem views after both images. Until this step,
-        // host writes through the game's map still use the current boot's mappings.
-        const auto map_error = ApplyLoadedHostMap(system, own_host_map, file_host_map);
-        step_done("host_map");
-        if (!map_error.empty()) {
-            throw damaged_once(map_error);
-        }
+        system.SaveStates().Gate().RelinkHeldAfterLoad();
         // The code as the game runs it from now on: the file's memory through the file's map.
         const bool code_changed = CodeHash(game) != code_before;
         step_done("code_after");
         std::string error;
         bool gpu_ok = false;
-        OnGpuThread(stop, [&] {
+        stop.OnGpuThread([&] {
             part_start = Clock::now();
             VideoCore::SaveState::MapForRestore(system, map_restore);
             part_done("gpu_map");
-            gpu_ok = VideoCore::SaveState::Load(system, files.gpu, error);
+            gpu_ok = VideoCore::SaveState::Load(system, *gpu_snapshot, error);
             part_done("gpu_state");
             // Invalidate cached data for the restored ranges before restoring native order marks.
             VideoCore::SaveState::InvalidateRestored(system, GuestMemoryRanges(system));
@@ -624,17 +648,9 @@ json LoadStateFiles(System& system, const std::filesystem::path& folder,
             part_done("gpu_native_order");
         });
         if (!gpu_ok) {
-            throw damaged_once(error);
+            throw std::runtime_error(error);
         }
-        // The game's threads get their host stacks, and the service loop threads on guest cores,
-        // which wait at the gate on this boot's stacks, get a wait that the gate can end.
         step_done("gpu_load");
-        const json threads = RebuildThreadsAfterLoad(system, loaded["wait_lists"]);
-        step_done("threads");
-        if (threads.contains("problems")) {
-            throw damaged_once(threads["problems"].dump());
-        }
-        system.SaveStates().Gate().RelinkHeldAfterLoad();
         // Guest time goes on from the stop of the save. A machine that was paused before this
         // stop keeps its own pause of the clock, so its offset is set here.
         const s64 saved_time = loaded["timers"]["guest_time_ns"].get<s64>();
@@ -693,13 +709,11 @@ json LoadStateFiles(System& system, const std::filesystem::path& folder,
         if (progress) {
             progress->Done();
         }
+        damage.Cancel();
         return report;
     } catch (const std::exception& e) {
-        // A step that throws has left the machine as a step that fails does.
-        if (is_damaged) {
-            throw;
-        }
-        throw damaged(e.what());
+        throw std::runtime_error{
+            fmt::format("the load failed part way and the game stays stopped: {}", e.what())};
     }
 }
 

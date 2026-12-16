@@ -49,11 +49,11 @@ struct MapBlock {
 [[nodiscard]] std::vector<MapBlock> MemoryMap(Kernel::KProcess& process);
 
 /// The host side of a process's page table: each run of pages with the memory it shows. The
-/// target is an offset into the backing memory (DeviceMemory::buffer) and the tag is HostMapRead
-/// and HostMapWrite. The kernel's own records of the map are guest memory. This table is not:
-/// the page table entries and the fastmem maps are host state.
+/// target is an offset into the backing memory (DeviceMemory::buffer). The tag holds the
+/// read, write and execute permissions. The page table entries and fastmem maps are host state.
 inline constexpr u64 HostMapRead = 1;
 inline constexpr u64 HostMapWrite = 2;
+inline constexpr u64 HostMapExecute = 4;
 [[nodiscard]] std::vector<Common::SaveState::MapRun> HostMap(System& system,
                                                             Kernel::KProcess& process);
 
@@ -62,7 +62,12 @@ inline constexpr u64 HostMapWrite = 2;
 /// change from the present table to the table of the save, and with that table (`result`).
 void ApplyHostMap(System& system, Kernel::KProcess& process,
                   const Common::SaveState::MapChange& change,
-                  std::span<const Common::SaveState::MapRun> result);
+                  std::span<const Common::SaveState::MapRun> result, size_t* mapped = nullptr);
+
+/// Restore the software translations needed to release pages after a failed host remap.
+void RestoreHostTranslations(System& system, Kernel::KProcess& process,
+                             std::span<const Common::SaveState::MapRun> changed,
+                             std::span<const Common::SaveState::MapRun> removed) noexcept;
 
 /// A hash of all executable memory of a process. A load compares it with the hash of the save:
 /// when they are equal, the JIT code caches still fit and stay.

@@ -24,6 +24,11 @@ public:
     explicit IAudioController(Core::System& system_);
     ~IAudioController() override;
 
+    f32 ActiveTargetVolumeAtStop() const {
+        const auto index = static_cast<size_t>(m_active_target);
+        return m_target_muted[index] ? 0.0f : static_cast<f32>(m_target_volumes[index]) / 15.0f;
+    }
+
 private:
     enum class ForceMutePolicy {
         Disable,

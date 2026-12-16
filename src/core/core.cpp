@@ -490,6 +490,7 @@ struct System::Impl {
                 return SystemResultStatus::ErrorKernelBusy;
             }
             kernel_stayed_up = false;
+            savestates.AfterShutdown();
             device_memory.reset();
             guest_memory_released = true;
         }
@@ -516,6 +517,7 @@ struct System::Impl {
             return SystemResultStatus::ErrorMemoryAllocation;
         }
         Kernel::Nx2ThreadStats::ReadSwitch();
+        build_id = {};
         // A save of the last game moved guest time on by its stop (StopPoint::Release). Core
         // timing lives as long as the emulator, so a new game's clock starts again with no offset.
         core_timing.SetGuestTimeOffset(std::chrono::nanoseconds{0});
@@ -964,6 +966,9 @@ struct System::Impl {
             general_channel_context.reset();
         }
         kernel_stayed_up = !kernel.Shutdown();
+        if (!kernel_stayed_up) {
+            savestates.AfterShutdown();
+        }
         stop_event = {};
         Network::RestartSocketOperations();
 

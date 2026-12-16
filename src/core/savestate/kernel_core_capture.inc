@@ -27,7 +27,7 @@ void KernelCore::CaptureHostState(Core::SaveState::HostCapture& capture) {
             impl->system.DeviceMemory().GetPointer<u8>(Core::DramMemoryMap::SlabHeapBase));
         const size_t slab_size = MemoryLayout().GetSlabRegion().GetSize();
         bounds->clear();
-        slab_heap_container->ForEach([&](const auto& heap) {
+        slab_heap_container->ForEach([&](const char*, const auto& heap) {
             const HeapBounds own = heap.GetBounds();
             bounds->push_back(own.start - slab_begin < slab_size ? std::optional{own}
                                                                  : std::nullopt);
@@ -36,7 +36,7 @@ void KernelCore::CaptureHostState(Core::SaveState::HostCapture& capture) {
     capture.Object(*slab_heap_container);
     capture.OnLoad([this, bounds] {
         size_t index = 0;
-        slab_heap_container->ForEach([&bounds, &index](auto& heap) {
+        slab_heap_container->ForEach([&bounds, &index](const char*, auto& heap) {
             if (const auto& own = (*bounds)[index++]) {
                 heap.SetBoundsAfterLoad(*own);
             }

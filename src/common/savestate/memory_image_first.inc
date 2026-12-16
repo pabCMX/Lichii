@@ -101,12 +101,16 @@ RoundResult PrefillRound(MemoryStore& store, std::span<const Piece> span, const 
     std::vector<u8> kinds(page_count, ZeroPage);
     std::vector<PageHash> hashes(page_count);
     std::vector<PageRef> refs(page_count);
+    if (span.size() > NoFrame - store.frame_limit || threads > ~u32{0} - store.next_pack) {
+        error = "the store has no free frame or pack numbers";
+        return {};
+    }
     const u32 first_pack = store.next_pack;
     store.next_pack += static_cast<u32>(threads);
     FrameWriter writer{threads, [&](size_t worker) {
                            return store.PackPath(first_pack + static_cast<u32>(worker));
                        }};
-    const u32 first_new_frame = static_cast<u32>(store.frames.size());
+    const u32 first_new_frame = store.frame_limit;
     std::atomic<u32> next_frame{first_new_frame};
     struct NewFrame {
         u32 frame;
@@ -151,16 +155,17 @@ RoundResult PrefillRound(MemoryStore& store, std::span<const Piece> span, const 
         EnterBackgroundMode();
         Worker& worker = work[worker_index];
         while (!give_way()) {
+            if (worker.blocks % 64 == 0 && !EnoughRam(worker)) {
+                low_ram.store(true);
+                break;
+            }
             const size_t i = next.fetch_add(1);
             if (i >= span.size()) {
                 break;
             }
+            ++worker.blocks;
             const auto begun = Clock::now();
             const Piece& piece = span[i];
-            if (++worker.blocks % 64 == 1 && !EnoughRam(worker)) {
-                low_ram.store(true);
-                break;
-            }
             // One read of the block. The game can write it meanwhile: what follows uses only the
             // copy, so each stored page has the bytes of its hash.
             const u64 resident = InWorkingSet(base, piece.offset, piece.size / PageSize);
@@ -264,42 +269,20 @@ RoundResult PrefillRound(MemoryStore& store, std::span<const Piece> span, const 
         writer.Finish(worker_index);
         worker.work += Clock::now() - finishing;
     };
-    {
-        std::vector<std::thread> running;
-        for (size_t worker = 1; worker < threads; ++worker) {
-            running.emplace_back(run, worker);
-        }
-        run(0);
-        for (std::thread& thread : running) {
-            thread.join();
-        }
-    }
+    RunWorkers(threads, run);
     result.taken = (std::min)(next.load(), span.size());
 
     // The commit: the new pages are safe on the disk before the frame table names them, and the
     // frame table before the round's table uses it.
     const auto commit_start = Clock::now();
-    bool frames_published = false;
-    std::vector<u32> packs;
     const auto fail = [&](std::string text) {
         error = std::move(text);
-        if (!frames_published) {
-            std::error_code ec;
-            for (const u32 pack : packs) {
-                std::filesystem::remove(store.PackPath(pack), ec);
-            }
-        }
         // The index has the pages of this round: it is built again from the tables.
         store.Forget();
         result.ok = false;
         return result;
     };
     const bool closed = writer.Close();
-    for (size_t worker = 0; worker < threads; ++worker) {
-        if (writer.Made(worker)) {
-            packs.push_back(first_pack + static_cast<u32>(worker));
-        }
-    }
     for (const Worker& worker : work) {
         stats.pages += worker.pages;
         stats.zero_pages += worker.zero;
@@ -317,14 +300,14 @@ RoundResult PrefillRound(MemoryStore& store, std::span<const Piece> span, const 
     if (!closed) {
         return fail(fmt::format("cannot write to {} (disk full?)", store.folder.generic_string()));
     }
-    for (const u32 pack : packs) {
-        if (!SyncFile(store.PackPath(pack))) {
-            return fail(fmt::format("cannot flush {}", store.PackPath(pack).generic_string()));
+    for (const auto& path : writer.Paths()) {
+        if (!SyncFile(path)) {
+            return fail(fmt::format("cannot flush {}", path.generic_string()));
         }
     }
     const u32 frame_end = next_frame.load();
     if (frame_end != first_new_frame) {
-        store.frames.resize(frame_end);
+        store.frame_limit = frame_end;
         for (size_t index = 0; index < work.size(); ++index) {
             std::unordered_map<u32, u64> place;
             for (const auto& [frame, offset] : writer.Placed(index)) {
@@ -339,20 +322,13 @@ RoundResult PrefillRound(MemoryStore& store, std::span<const Piece> span, const 
                                             .pack = first_pack + static_cast<u32>(index),
                                             .size = made.size,
                                             .pages = made.pages,
-                                            .kind = made.kind,
-                                            .used = true};
+                                            .kind = made.kind};
             }
         }
         for (u32 frame = first_new_frame; frame < frame_end; ++frame) {
-            if (!store.frames[frame].used) {
+            if (!store.frames.contains(frame)) {
                 return fail("a frame of the pre-fill was not written");
             }
-        }
-        const Written written = store.SaveFrames();
-        frames_published = written != Written::No;
-        if (written != Written::Durable) {
-            return fail(fmt::format("cannot write the frame table of {}",
-                                    store.folder.generic_string()));
         }
     }
     // The round's table: the blocks that it did.
@@ -376,6 +352,18 @@ RoundResult PrefillRound(MemoryStore& store, std::span<const Piece> span, const 
             table.frames.push_back(refs[page].frame);
             table.indexes.push_back(refs[page].index);
         }
+    }
+    if (frame_end != first_new_frame) {
+        const Written written = store.SaveFrames(&table, 0, stop);
+        if (written != Written::No) {
+            writer.ReleaseFiles();
+        }
+        if (written != Written::Durable) {
+            return fail(fmt::format("cannot write the frame table of {}",
+                                    store.folder.generic_string()));
+        }
+    } else if (!store.CheckReferences(table, stop)) {
+        return fail("the pre-fill refers to a damaged pack");
     }
     if (!table.hashes.empty()) {
         std::error_code ec;
@@ -449,7 +437,12 @@ bool PrefillMemoryStore(const std::filesystem::path& store_root, const u8* base,
             stats.no_disk = true;
             break;
         }
-        StoreGuard guard{store, true};
+        const auto wait = stop.stop_possible() ? StoreGuard::Wait::UntilStop
+                                               : StoreGuard::Wait::Bounded;
+        StoreGuard guard{store, true, wait, stop};
+        if (stop.stop_requested()) {
+            break;
+        }
         if (!guard.Locked()) {
             error = fmt::format("cannot lock the store {}", store.folder.generic_string());
             ok = false;
@@ -467,10 +460,20 @@ bool PrefillMemoryStore(const std::filesystem::path& store_root, const u8* base,
         const size_t end = (std::min)(pieces.size(), cursor + round_blocks);
         const std::filesystem::path table_path =
             folder / fmt::format("{}r{:06}", prefix, round) / TableName;
-        const RoundResult result = PrefillRound(
-            store, std::span{pieces}.subspan(cursor, end - cursor), base, options, table_path,
-            stats, stop, start, paced_bytes, ram, error);
+        RoundResult result;
+        try {
+            result = PrefillRound(store, std::span{pieces}.subspan(cursor, end - cursor), base,
+                                  options, table_path, stats, stop, start, paced_bytes, ram, error);
+        } catch (...) {
+            store.Forget();
+            error = "a pre-fill worker failed";
+            return false;
+        }
         if (!result.ok) {
+            if (stop.stop_requested()) {
+                error.clear();
+                break;
+            }
             ok = false;
             break;
         }
@@ -487,7 +490,7 @@ bool PrefillMemoryStore(const std::filesystem::path& store_root, const u8* base,
         // The tables of the passes before go, and a cleanup takes out what only they used. The
         // store's lock keeps the scan of the tables in another process out of the deletion.
         // When the lock cannot be taken, the tables stay for the next pass or the next drop.
-        const StoreGuard guard{store, true};
+        const StoreGuard guard{store, true, StoreGuard::Wait::Once, stop};
         std::error_code ec;
         for (const auto& entry : std::filesystem::directory_iterator{folder, ec}) {
             if (guard.Locked() && !entry.path().filename().string().starts_with(prefix)) {
@@ -510,7 +513,8 @@ void DropPrefill(const std::filesystem::path& store_root) {
     }
     {
         // As at the end of a pass: no scan of the tables runs in the deletion.
-        const StoreGuard guard{*StoreAt(store_root), true};
+        const auto store = StoreAt(store_root);
+        const StoreGuard guard{*store, true, StoreGuard::Wait::Once};
         if (!guard.Locked()) {
             return;
         }

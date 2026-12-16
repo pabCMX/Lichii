@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <cstddef>
+
 #include <atomic>
 #include <string>
 
@@ -52,6 +54,10 @@ public:
 
     KClientSession& GetClientSession() {
         return m_client;
+    }
+
+    static constexpr bool IsWaitObjectOffset(size_t offset) {
+        return offset == offsetof(KSession, m_server);
     }
 
     KServerSession& GetServerSession() {

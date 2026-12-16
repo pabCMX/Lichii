@@ -416,6 +416,7 @@ public:
             TryReleasePendingFences<true>();
             return true;
         } else {
+            const auto deadline = std::chrono::steady_clock::now() + limit;
             struct Wait {
                 std::mutex mutex;
                 std::condition_variable cv;
@@ -432,7 +433,7 @@ public:
                 true);
             SubmitDeferredWork();
             std::unique_lock lock{wait->mutex};
-            return wait->cv.wait_for(lock, limit, [&wait] { return wait->done; });
+            return wait->cv.wait_until(lock, deadline, [&wait] { return wait->done; });
         }
     }
 

@@ -182,6 +182,11 @@ public:
     Asid RegisterProcess(Memory::Memory* memory);
     void UnregisterProcess(Asid id);
 
+    /// The service gate holds process registrations fixed at a save state stop.
+    [[nodiscard]] const Memory::Memory* RegisteredProcessAtStop(Asid asid) const {
+        return asid.id < registered_processes.size() ? registered_processes[asid.id] : nullptr;
+    }
+
     /// Snapshot for unmapped-read reports: the process this device page was last mapped under
     /// (Asid.id + 1, or 0 when no mapping was recorded). Lock-free and diagnostic-only: a stale
     /// view would only change a log line.

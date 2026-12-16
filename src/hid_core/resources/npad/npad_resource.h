@@ -47,6 +47,8 @@ public:
     explicit NPadResource(KernelHelpers::ServiceContext& context);
     ~NPadResource();
 
+    void CaptureStyles(Core::SaveState::HostCapture& capture);
+
     NPadData* GetActiveData();
     u64 GetActiveDataAruid();
 

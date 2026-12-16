@@ -675,6 +675,10 @@ public:
     explicit nx2_stub_device(Core::System& system_, std::string name_)
         : nvdevice{system_}, name{std::move(name_)} {}
 
+    std::string_view DeviceName() const override {
+        return name;
+    }
+
     NvResult Ioctl1(DeviceFD fd, Ioctl command, std::span<const u8> input,
                     std::span<u8> output) override {
         return Stub(fd, command, input, output, {});

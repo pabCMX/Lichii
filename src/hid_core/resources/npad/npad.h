@@ -63,6 +63,7 @@ public:
     /// After the applets' shared memory addresses were taken again (a save state load from
     /// another boot): the pointer of each controller into its applet's shared memory follows.
     void RefreshSharedMemory();
+    void CaptureStyles(Core::SaveState::HostCapture& capture);
 
     Result ActivateNpadResource();
     Result ActivateNpadResource(u64 aruid);

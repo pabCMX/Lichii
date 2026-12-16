@@ -26,6 +26,7 @@
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/k_worker_task_manager.h"
 #include "core/hle/kernel/kernel.h"
+#include "core/hle/kernel/svc_common.h"
 #include "core/savestate/host_only.h"
 #include "core/savestate/manager.h"
 #include "core/savestate/service_gate.h"
@@ -186,6 +187,11 @@ void StopPoint::Attempts(Clock::time_point deadline) {
     const bool finish = system.IsMulticore() && !report.paused_at_entry;
     finish_calls = finish;
     while (true) {
+        if (report.attempts != 0 && Clock::now() >= deadline) {
+            report.stopped = false;
+            report.quiet = false;
+            break;
+        }
         // The problems of the attempt before: each attempt's problems count once, and those of
         // the last attempt stay in `problems` only.
         for (const std::string& problem : report.problems) {
@@ -216,7 +222,7 @@ void StopPoint::Attempts(Clock::time_point deadline) {
         // Waits that only the game can end go into the state (Tegra::IsCarriedWait).
         u32 carried = 0;
         if (gpu_waits && gpu_hold) {
-            RunOnHold([&] {
+            gpu_hold->Run([&] {
                 const auto views = VideoCore::SaveState::SuspendedChannelsNow(system);
                 if (!views.empty() && std::ranges::all_of(views, [](const auto& view) {
                         return Tegra::IsCarriedWait(view);
@@ -245,10 +251,10 @@ void StopPoint::Attempts(Clock::time_point deadline) {
                     thread.svc));
             }
         }
-        if (finish && !ran.empty() && !RanWaitsRebuilt(true)) {
+        if (!options.saving && finish && !ran.empty() && !RanWaitsRebuilt(true)) {
             report.quiet = false;
         }
-        if (report.quiet && carried != 0 && !ConfirmCarried()) {
+        if (report.quiet && (options.saving || carried != 0) && !ConfirmCarried()) {
             report.quiet = false;
             report.carried_channels = 0;
         }
@@ -283,12 +289,13 @@ void StopPoint::Attempts(Clock::time_point deadline) {
             }
         }
         report.between_ms += MsSince(between);
-        if (finish && Clock::now() >= deadline) {
-            report.stopped = false;
-            report.quiet = false;
-            break;
-        }
     }
+}
+
+Clock::time_point StopOptions::FenceDeadline(Clock::time_point now, Clock::time_point stop,
+                                             bool first, bool carried) const {
+    const auto limit = now + FenceWaitLimit;
+    return saving && first && !carried ? limit : (std::min)(stop, limit);
 }
 
 bool StopPoint::ConfirmCarried() {
@@ -296,13 +303,14 @@ bool StopPoint::ConfirmCarried() {
     // thread's work is outside them in part (a mirrored release, a report of the query cache):
     // it runs now, with the machine held, and then the waits must still be carried kinds and
     // the check must still pass. Its wakes of game threads show at the second look.
-    bool drained = false;
-    RunOnHold([&] {
-        const auto limit = std::clamp(Remaining(stop_deadline), std::chrono::milliseconds{1},
-                                      std::chrono::milliseconds{FenceWaitLimit});
-        drained = VideoCore::SaveState::WaitFenceWork(system, limit);
-    });
-    if (!drained) {
+    if (options.saving) {
+        RequireNoRenderThread();
+        RequireSaveStateRenderer(system);
+    }
+    const auto deadline = options.FenceDeadline(Clock::now(), stop_deadline, !drained_once,
+                                                report.carried_channels != 0);
+    drained_once = true;
+    if (!DrainFences(deadline)) {
         report.problems.emplace_back(
             "the GPU did not come to rest: its fence work took too long, or work or a syncpoint "
             "action was left");
@@ -310,16 +318,22 @@ bool StopPoint::ConfirmCarried() {
     }
     fences_drained = true;
     bool carried = true;
-    RunOnHold([&] {
-        const auto views = VideoCore::SaveState::SuspendedChannelsNow(system);
-        carried = std::ranges::all_of(views, [](const auto& view) {
-            return Tegra::IsCarriedWait(view);
+    if (report.carried_channels || system.GPU().HasSuspendedChannels()) {
+        gpu_hold->Run([&] {
+            const auto views = VideoCore::SaveState::SuspendedChannelsNow(system);
+            carried = std::ranges::all_of(views, [](const auto& view) {
+                return Tegra::IsCarriedWait(view);
+            });
         });
-    });
+    }
     auto& kernel = system.Kernel();
-    const bool rest = ThreadsInCall(kernel, *game) == 0 &&
-                      !system.Host1x().GetSyncpointManager().HasPendingActions() &&
-                      (!finish_calls || ran.empty() || RanWaitsRebuilt(false));
+    if (options.saving) {
+        CheckSaveWaits(kernel, *game, report.problems);
+    }
+    const bool rest = !system.Host1x().GetSyncpointManager().HasPendingActions() &&
+                      (options.saving ? report.problems.empty()
+                                      : ThreadsInCall(kernel, *game) == 0 &&
+                                            (!finish_calls || ran.empty() || RanWaitsRebuilt(false)));
     if (!carried || !rest) {
         report.problems.emplace_back("the fence work changed what the stop carries");
         return false;
@@ -401,7 +415,8 @@ bool StopPoint::TryStop(Clock::time_point deadline) {
     const bool held = HoldGpu(deadline);
     step_done(report.gpu_ms);
     if (!held) {
-        report.problems.emplace_back("the GPU thread did not finish its queued work in time");
+        report.problems.emplace_back(
+            "the GPU still has queued work or did not reach the stop in time");
         return false;
     }
 
@@ -447,11 +462,7 @@ void StopPoint::Release() {
     }
     fences_drained = false;
     if (gpu_hold) {
-        {
-            std::scoped_lock lock{gpu_hold->mutex};
-            gpu_hold->release = true;
-        }
-        gpu_hold->changed.notify_all();
+        gpu_hold->Release();
         gpu_hold.reset();
     }
     if (gate_closed) {
@@ -505,43 +516,92 @@ bool StopPoint::HoldGpu(Clock::time_point deadline) {
     gpu_hold = hold;
     // The function runs after every command queued before it, on the front GPU thread with the
     // back thread drained. It keeps the GPU thread there until the release.
-    VideoCore::SaveState::RunAtBoundary(system, [hold] {
-        std::unique_lock lock{hold->mutex};
-        hold->arrived = true;
-        hold->changed.notify_all();
-        while (true) {
-            hold->changed.wait(lock, [&] { return hold->release || !hold->jobs.empty(); });
-            if (!hold->jobs.empty()) {
-                auto job = std::move(hold->jobs.front());
-                hold->jobs.pop_front();
-                lock.unlock();
-                job();
-                lock.lock();
-                ++hold->jobs_done;
-                hold->changed.notify_all();
-                continue;
-            }
+    const bool queued = VideoCore::SaveState::RunAtBoundary(
+        system, deadline,
+        [hold](bool ready, std::exception_ptr failure) { hold->Serve(ready, failure); });
+    return queued && hold->WaitUntil(deadline);
+}
+
+void GpuHold::Serve(bool ready, std::exception_ptr failure) {
+    std::unique_lock lock{mutex};
+    arrival_error = failure;
+    boundary_ready = ready;
+    changed.notify_all();
+    if (!ready || failure) {
+        return;
+    }
+    while (true) {
+        changed.wait(lock, [this] { return release || !jobs.empty(); });
+        if (jobs.empty()) {
             return;
         }
-    });
-    std::unique_lock lock{hold->mutex};
-    return hold->changed.wait_until(lock, deadline, [&] { return hold->arrived; });
+        auto job = std::move(jobs.front());
+        jobs.pop_front();
+        lock.unlock();
+        job();
+        lock.lock();
+    }
+}
+
+bool GpuHold::WaitUntil(Clock::time_point deadline) {
+    std::unique_lock lock{mutex};
+    if (!changed.wait_until(lock, deadline, [this] { return boundary_ready.has_value(); })) {
+        return false;
+    }
+    if (arrival_error) {
+        std::rethrow_exception(arrival_error);
+    }
+    return *boundary_ready;
+}
+
+void GpuHold::Release() {
+    {
+        std::scoped_lock lock{mutex};
+        release = true;
+    }
+    changed.notify_all();
 }
 
 bool StopPoint::OnGpuThread(std::function<void()> func) {
     if (!report.stopped || !gpu_hold) {
         return false;
     }
-    RunOnHold(std::move(func));
+    gpu_hold->Run(std::move(func));
     return true;
 }
 
-void StopPoint::RunOnHold(std::function<void()> func) {
-    std::unique_lock lock{gpu_hold->mutex};
-    const u64 target = gpu_hold->jobs_done + gpu_hold->jobs.size() + 1;
-    gpu_hold->jobs.push_back(std::move(func));
-    gpu_hold->changed.notify_all();
-    gpu_hold->changed.wait(lock, [&] { return gpu_hold->jobs_done >= target; });
+bool StopPoint::DrainFences(Clock::time_point deadline) {
+    // A driver call can outlast the stop. The GPU job owns its inputs until it returns.
+    return gpu_hold && gpu_hold->DrainUntil(
+        [&system = system, deadline] {
+            const auto limit = Remaining(deadline);
+            return limit.count() > 0 && VideoCore::SaveState::WaitFenceWork(system, limit);
+        },
+        deadline);
+}
+
+std::future<bool> GpuHold::Submit(std::function<bool()> func) {
+    std::packaged_task<bool()> job{std::move(func)};
+    auto result = job.get_future();
+    {
+        std::scoped_lock lock{mutex};
+        jobs.push_back(std::move(job));
+    }
+    changed.notify_all();
+    return result;
+}
+
+void GpuHold::Run(std::function<void()> func) {
+    Submit([&func] {
+        func();
+        return true;
+    }).get();
+}
+
+bool GpuHold::DrainUntil(std::function<bool()> drain, Clock::time_point deadline) {
+    auto result = Submit(std::move(drain));
+    return result.wait_until(deadline) == std::future_status::ready && result.get() &&
+           Clock::now() < deadline;
 }
 
 bool StopPoint::FinishCalls(Clock::time_point deadline) {
@@ -656,16 +716,17 @@ bool StopPoint::FinishCalls(Clock::time_point deadline) {
     return done;
 }
 
-bool StopPoint::RanWaitIsRebuilt(Kernel::KThread& thread) {
-    auto& kernel = system.Kernel();
+bool StopPoint::WaitIsRebuilt(Kernel::KernelCore& kernel, Kernel::KProcess& game,
+                              Kernel::KThread& thread) {
     u32 svc{};
     bool reason_matches{};
     bool game_lock_wait{};
     {
         Kernel::KScopedSchedulerLock scheduler_lock{kernel};
-        if ((thread.GetRawState() & Kernel::ThreadState::Mask) !=
-            Kernel::ThreadState::Waiting) {
-            return true;
+        const auto state = thread.GetRawState() & Kernel::ThreadState::Mask;
+        if (state != Kernel::ThreadState::Waiting) {
+            // A fence can end a wait after the stop, before the caller has left its SVC.
+            return state != Kernel::ThreadState::Runnable || thread.GetCurrentSvcPlusOne() == 0;
         }
         svc = thread.GetCurrentSvcPlusOne() - 1;
         reason_matches =
@@ -678,9 +739,12 @@ bool StopPoint::RanWaitIsRebuilt(Kernel::KThread& thread) {
         // the handle in x0 names, as thread_rebuild.cpp (PlanLockWait) finds them.
         const auto handle = static_cast<Kernel::Handle>(thread.GetContext().r[0]);
         return game_lock_wait &&
-               game->GetHandleTable()
+               game.GetHandleTable()
                    .GetObjectWithoutPseudoHandle<Kernel::KThread>(kernel, handle)
                    .IsNotNull();
+    }
+    if (reason_matches && svc == 0x18) {
+        return static_cast<u32>(thread.GetContext().r[2]) <= Kernel::Svc::ArgumentHandleCountMax;
     }
     if (reason_matches) {
         return true;
@@ -691,9 +755,20 @@ bool StopPoint::RanWaitIsRebuilt(Kernel::KThread& thread) {
     // SendSyncRequest: the wait for the reply is the one with the thread's request in the
     // session, as thread_rebuild.cpp (PlanServiceCall) finds it. The services hold at the gate.
     const auto handle = static_cast<Kernel::Handle>(thread.GetContext().r[0]);
-    auto session = game->GetHandleTable().GetObject<Kernel::KClientSession>(kernel, handle);
+    auto session = game.GetHandleTable().GetObject<Kernel::KClientSession>(kernel, handle);
     return session.IsNotNull() &&
            session->GetParent()->GetServerSession().FindSyncRequest(&thread) != nullptr;
+}
+
+void StopPoint::CheckSaveWaits(Kernel::KernelCore& kernel, Kernel::KProcess& game,
+                               std::vector<std::string>& problems) {
+    Kernel::KScopedLightLock lock{game.GetListLock()};
+    for (auto& thread : game.GetThreadList()) {
+        if (!WaitIsRebuilt(kernel, game, thread)) {
+            problems.push_back(fmt::format("cannot restore thread {} in call {:#x}",
+                                           thread.GetThreadId(), thread.GetCurrentSvcPlusOne() - 1));
+        }
+    }
 }
 
 bool StopPoint::RanWaitsRebuilt(bool add_problems) {
@@ -705,7 +780,7 @@ bool StopPoint::RanWaitsRebuilt(bool add_problems) {
         if (std::ranges::find(ran, thread.GetThreadId()) == ran.end()) {
             continue;
         }
-        if (!RanWaitIsRebuilt(thread)) {
+        if (!WaitIsRebuilt(system.Kernel(), *game, thread)) {
             rebuilt = false;
             if (!add_problems) {
                 continue;
@@ -770,7 +845,7 @@ u32 StopPoint::ThreadsInCall(Kernel::KernelCore& kernel, Kernel::KProcess& proce
 }
 
 bool StopPoint::LeavesCallAtStop(const ThreadAtStop& thread) {
-    // These calls reach KThread::OnSvcExit or enter a wait that RanWaitIsRebuilt checks.
+    // These calls reach KThread::OnSvcExit or enter a wait that WaitIsRebuilt checks.
     // Other calls require another stop attempt. ReplyAndReceive, for example, copies a
     // message through guest memory.
     switch (thread.svc) {

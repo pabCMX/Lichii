@@ -5,7 +5,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <functional>
+#include <map>
+#include <set>
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -16,6 +19,7 @@
 #include "core/hle/service/nvdrv/core/heap_mapper.h"
 #include "core/hle/service/nvdrv/core/nvmap.h"
 #include "core/memory.h"
+#include "core/savestate/host_capture.h"
 #include "video_core/host1x/host1x.h"
 
 using Core::Memory::LICHII_PAGESIZE;
@@ -91,6 +95,132 @@ NvResult NvMap::Handle::Duplicate(bool internal_session,
 }
 
 NvMap::NvMap(Container& core_, Tegra::Host1x::Host1x& host1x_) : host1x{host1x_}, core{core_} {}
+
+namespace {
+struct SavedPin {
+    static constexpr bool plain_data = true;
+    DAddr address;
+    s64 count;
+    s32 references;
+    u32 in_heap;
+
+    bool Valid() const {
+        return references >= 0 && count >= 0 && (address || (!count && !in_heap));
+    }
+    bool Pending() const {
+        return address && !count;
+    }
+};
+static_assert(sizeof(SavedPin) == 24);
+
+struct SavedHandle {
+    SavedPin pin{};
+    std::map<u64, s32> holders; ///< The guest references of each session (Handle::session_dupes)
+
+    friend void Pack(Common::SaveState::Packer& out, const SavedHandle& handle) {
+        Pack(out, handle.pin);
+        Pack(out, handle.holders);
+    }
+    friend bool Unpack(Common::SaveState::Unpacker& in, SavedHandle& handle) {
+        return Unpack(in, handle.pin) && Unpack(in, handle.holders);
+    }
+};
+} // namespace
+
+void NvMap::CapturePins(Core::SaveState::HostCapture& capture) {
+    // The handles keep references to this boot's process. Low pins also have
+    // a mapping in the Host1x address space. The GPU and SMMU maps load separately.
+    std::scoped_lock lock{handles_lock, unmap_queue_lock};
+    std::map<Handle::Id, std::array<u64, 12>> backing;
+    const auto describe = [](const Handle& handle) {
+        // FreeHandle clears the pins on the last guest release. Display owners
+        // can still unpin the detached handle before the last display release.
+        const bool in_heap = handle.heap != nullptr;
+        const bool detached = !handle.d_address && !handle.dupes && !in_heap;
+        const auto pins = detached && handle.pins < 0 ? 0 : handle.pins;
+        return SavedPin{handle.d_address, pins, handle.dupes, in_heap};
+    };
+    bool valid = true;
+    size_t pending_count{};
+    for (const auto& [id, handle] : handles) {
+        const auto pin = describe(*handle);
+        valid &= pin.Valid() && pin.Pending() == handle->unmap_queue_entry.has_value();
+        pending_count += pin.Pending();
+        const auto* owner = handle->owner.GetPointerUnsafe();
+        backing[id] = {handle->device_shared, handle->address, handle->size, handle->aligned_size,
+                       handle->pin_virt_address, owner ? owner->GetProcessId() : 0,
+                       handle->allocated, handle->orig_size, handle->align, handle->kind,
+                       handle->flags.raw, static_cast<u64>(handle->internal_dupes)};
+    }
+    for (auto it = unmap_queue.begin(); it != unmap_queue.end(); ++it) {
+        valid &= (*it)->unmap_queue_entry == it && handles.contains((*it)->id);
+    }
+    capture.Require("NVMap pin counts and unmap queue",
+                    valid && pending_count == unmap_queue.size());
+    capture.RequireSame("NVMap backing memory", backing);
+    capture.State([&] { return next_handle_id.load(std::memory_order_relaxed); },
+                  [&](u32 next) { next_handle_id.store(next, std::memory_order_relaxed); });
+
+    using State = std::pair<std::map<Handle::Id, SavedHandle>, std::vector<Handle::Id>>;
+    capture.PreparedState(
+        [&] {
+            State state;
+            for (const auto& [id, handle] : handles) {
+                state.first[id] = {describe(*handle), {handle->session_dupes.begin(),
+                                                       handle->session_dupes.end()}};
+            }
+            for (const auto& handle : unmap_queue) {
+                state.second.push_back(handle->id);
+            }
+            return state;
+        },
+        [&](State state) -> std::function<void()> {
+            if (state.first.size() != handles.size()) {
+                return {};
+            }
+            std::set<Handle::Id> pending;
+            std::map<Handle::Id, std::shared_ptr<HeapMapper>> heaps;
+            for (const auto& [id, saved] : state.first) {
+                const auto& pin = saved.pin;
+                if (!backing.contains(id) || !pin.Valid()) {
+                    return {};
+                }
+                if (pin.in_heap && !(heaps[id] = handles.at(id)->session_heap.lock())) {
+                    return {};
+                }
+                if (pin.Pending()) {
+                    pending.insert(id);
+                }
+            }
+            std::list<std::shared_ptr<Handle>> queue;
+            for (const auto id : state.second) {
+                if (!pending.erase(id)) {
+                    return {};
+                }
+                queue.push_back(handles.at(id));
+            }
+            if (!pending.empty()) {
+                return {};
+            }
+            // The caller holds both locks again when it installs this entry.
+            return [this, saved = std::move(state.first), heaps = std::move(heaps),
+                    queue = std::move(queue)]() mutable {
+                for (auto& [id, handle] : handles) {
+                    handle->unmap_queue_entry.reset();
+                    const auto& [pin, holders] = saved.at(id);
+                    handle->dupes = pin.references;
+                    handle->d_address = pin.address;
+                    handle->pins = pin.count;
+                    handle->heap = heaps[id];
+                    handle->session_dupes = {holders.begin(), holders.end()};
+                }
+                unmap_queue.swap(queue);
+                for (auto it = unmap_queue.begin(); it != unmap_queue.end(); ++it) {
+                    (*it)->unmap_queue_entry = it;
+                }
+            };
+        });
+}
 
 void NvMap::AddHandle(std::shared_ptr<Handle> handle_description) {
     std::scoped_lock lock(handles_lock);

@@ -9,19 +9,23 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <stdexcept>
 #include <string>
 
 #include "audio_core/sink/silent_input_stream.h"
 #include "audio_core/sink/sink.h"
 #include "audio_core/sink/sink_stream.h"
 #include "common/logging.h"
+#include "common/scope_exit.h"
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/hle/kernel/k_event.h"
 #include "core/hle/kernel/k_process.h"
+#include "core/hle/service/audio/audio_controller.h"
 #include "core/hle/service/audio/errors.h"
 #include "core/hle/service/audio/nx2_sysmix.h"
 #include "core/hle/service/kernel_helpers.h"
+#include "core/hle/service/sm/sm.h"
 #include "core/memory.h"
 #include "core/savestate/host_capture.h"
 
@@ -36,14 +40,82 @@ constexpr u32 MaxChannels = 6;
 u64 AlignUp(u64 value, u64 alignment) {
     return (value + alignment - 1) & ~(alignment - 1);
 }
+
+struct StreamState {
+    static constexpr bool plain_data = true;
+    u32 channels;
+    AudioCore::SampleFormat format;
+    bool open;
+    bool engaged;
+    bool faulted;
+    f32 volume;
+};
+static_assert(sizeof(StreamState) == 12);
+
+struct HostStream {
+    HostStream(Core::System& system_, AudioCore::Sink::Sink& sink_, u32 id_, bool input_)
+        : system{system_}, sink{sink_}, id{id_}, input_stream{input_} {}
+
+    ~HostStream() {
+        ReleaseHost();
+    }
+
+    void ReleaseHost() {
+        if (host == silent_input.get()) {
+            silent_input.reset();
+        } else {
+            sink.CloseStream(host);
+        }
+        host = nullptr;
+    }
+
+    /// Replace a host microphone that failed to open or start with silence the guest can capture.
+    void UseSilentInput(u32 guest_channels) {
+        LOG_WARNING(Service_Audio,
+                    "sysmix stream {}: host microphone unavailable, capturing silence", id);
+        ReleaseHost();
+        silent_input = std::make_unique<AudioCore::Sink::SilentInputStream>(system, guest_channels);
+        host = silent_input.get();
+    }
+
+    bool AcquireHost(u32 guest_channels) {
+        host = sink.AcquireSinkStream(system, guest_channels, "sysmix-" + std::to_string(id),
+                                      input_stream ? AudioCore::Sink::StreamType::In
+                                                   : AudioCore::Sink::StreamType::Sysmix);
+        if (input_stream && (!host || !host->IsReady())) {
+            UseSilentInput(guest_channels);
+        }
+        if (!host || !host->IsReady()) {
+            ReleaseHost();
+            return false;
+        }
+        return true;
+    }
+
+    bool StartHost(u32 guest_channels) {
+        host->Start();
+        if (input_stream && (!host->IsReady() || host->IsPaused())) {
+            UseSilentInput(guest_channels);
+            host->Start();
+        }
+        return host->IsReady() && !host->IsPaused();
+    }
+
+    Core::System& system;
+    AudioCore::Sink::Sink& sink;
+    u32 id;
+    bool input_stream;
+    AudioCore::Sink::SinkStream* host{};
+    std::unique_ptr<AudioCore::Sink::SinkStream> silent_input;
+};
 } // namespace
 
-struct SysmixOutput::Impl {
+struct SysmixOutput::Impl : HostStream {
     Impl(Core::System& system_, Kernel::KProcess& process_, AudioCore::Sink::Sink& sink_, u32 id_,
          u64 buffer_, u64 size_, u32 creation_flags_, bool input_)
-        : system{system_}, process{system.Kernel(), &process_}, sink{sink_},
-          context{system, fmt::format("sysmix {}", id_)}, id{id_}, buffer{buffer_}, size{size_},
-          creation_flags{creation_flags_}, input_stream{input_} {
+        : HostStream{system_, sink_, id_, input_}, process{system.Kernel(), &process_},
+          context{system, fmt::format("sysmix {}", id_)}, buffer{buffer_}, size{size_},
+          creation_flags{creation_flags_} {
         state_event = context.CreateEvent("sysmix state");
         data_event = context.CreateEvent("sysmix data");
     }
@@ -63,24 +135,6 @@ struct SysmixOutput::Impl {
         if (state_event) {
             state_event->Signal(system.Kernel());
         }
-    }
-
-    void ReleaseHost() {
-        if (host == silent_input.get()) {
-            silent_input.reset();
-        } else {
-            sink.CloseStream(host);
-        }
-        host = nullptr;
-    }
-
-    /// Replace a host microphone that failed to open or start with silence the guest can capture.
-    void UseSilentInput(u32 guest_channels) {
-        LOG_WARNING(Service_Audio,
-                    "sysmix stream {}: host microphone unavailable, capturing silence", id);
-        ReleaseHost();
-        silent_input = std::make_unique<AudioCore::Sink::SilentInputStream>(system, guest_channels);
-        host = silent_input.get();
     }
 
     /// Stop admission and notify the guest after invalid memory or a fatal host-stream failure.
@@ -135,20 +189,14 @@ struct SysmixOutput::Impl {
                  counters.deferred, filled, emu_us);
     }
 
-    Core::System& system;
     Kernel::KScopedAutoObject<Kernel::KProcess> process;
-    AudioCore::Sink::Sink& sink;
     KernelHelpers::ServiceContext context;
     Kernel::KEvent* state_event{};
     Kernel::KEvent* data_event{};
-    AudioCore::Sink::SinkStream* host{};
-    std::unique_ptr<AudioCore::Sink::SinkStream> silent_input;
     mutable std::mutex mutex;
-    u32 id;
     u64 buffer;
     u64 size;
     u32 creation_flags;
-    bool input_stream;
     u32 channels{2};
     AudioCore::SampleFormat format{};
     u32 frame_bytes{};
@@ -230,16 +278,7 @@ Result SysmixOutput::Open(u32 sample_type, u32 channels, u32 rate, u32 frames, u
                  memory.Read32Acquire(p.buffer + WriteOffset, write) && read < slots &&
                  write < slots,
              ResultInvalidAddressInfo);
-    p.host = p.sink.AcquireSinkStream(p.system, channels, "sysmix-" + std::to_string(p.id),
-                                      p.input_stream ? AudioCore::Sink::StreamType::In
-                                                     : AudioCore::Sink::StreamType::Sysmix);
-    if (p.input_stream && (!p.host || !p.host->IsReady())) {
-        p.UseSilentInput(channels);
-    }
-    if (!p.host || !p.host->IsReady()) {
-        p.ReleaseHost();
-        R_RETURN(ResultOperationFailed);
-    }
+    R_UNLESS(p.AcquireHost(channels), ResultOperationFailed);
     p.slots = static_cast<u32>(slots);
     p.format = format;
     p.frame_bytes = frame_bytes;
@@ -271,12 +310,7 @@ Result SysmixOutput::SetEngaged(bool engaged) {
         R_SUCCEED();
     }
     if (engaged) {
-        p.host->Start();
-        if (p.input_stream && (!p.host->IsReady() || p.host->IsPaused())) {
-            p.UseSilentInput(p.channels);
-            p.host->Start();
-        }
-        R_UNLESS(p.host->IsReady() && !p.host->IsPaused(), ResultOperationFailed);
+        R_UNLESS(p.StartHost(p.channels), ResultOperationFailed);
     } else {
         p.host->Stop();
         R_UNLESS(p.host->IsReady(), p.Fault(ResultOperationFailed));
@@ -568,8 +602,65 @@ SysmixOutputCounters SysmixOutput::GetCounters() const {
 void SysmixOutput::CaptureHostState(Core::SaveState::HostCapture& capture) {
     auto& p = *impl;
     std::scoped_lock lock{p.mutex};
-    capture.Copy(p.channels, p.format, p.frame_bytes, p.slots, p.consumer, p.data_mode, p.threshold,
-                 p.gain, p.open, p.engaged, p.faulted, p.counters);
+    capture.RequireSame("sysmix ring", std::array<u64, 5>{p.id, p.buffer, p.size, p.creation_flags,
+                                                          p.input_stream});
+    // Open and SetEngaged signal guest events. Prepare only the host stream at the load check.
+    capture.PreparedState(
+        [&] {
+            return StreamState{p.channels, p.format, p.open, p.engaged, p.faulted,
+                               p.host ? p.host->GetSystemVolume() : 1.0f};
+        },
+        [&p](const StreamState& state) {
+            const auto [channels, format, open, engaged, faulted, volume] = state;
+            std::shared_ptr<HostStream> replacement;
+            const bool reuse = open && !faulted && p.host && p.host->IsReady() &&
+                               p.channels == channels && p.format == format &&
+                               p.host->IsPaused() != engaged &&
+                               (p.input_stream || (!p.host->HasPendingAudio() &&
+                                                   p.host->GetQueueSize() == 0));
+            if (open && !faulted && !reuse) {
+                const auto previous = p.sink.GetSystemChannels();
+                SCOPE_EXIT {
+                    p.sink.RestoreSystemChannels(previous);
+                };
+                replacement = std::make_shared<HostStream>(p.system, p.sink, p.id, p.input_stream);
+                if (!replacement->AcquireHost(channels)) {
+                    throw std::runtime_error("Cannot reopen sysmix stream");
+                }
+                // The target can change even while this stream is closed.
+                f32 target = p.host ? p.host->GetSystemVolume() : volume;
+                if (!p.input_stream && p.system.IsPoweredOn() && p.system.ApplicationProcess()) {
+                    if (auto controller =
+                            p.system.ServiceManager().GetService<IAudioController>("audctl")) {
+                        target = controller->ActiveTargetVolumeAtStop();
+                    }
+                }
+                replacement->host->SetSystemVolume(target);
+                if (engaged && !replacement->StartHost(channels)) {
+                    throw std::runtime_error("Cannot start restored sysmix stream");
+                }
+            }
+            return [=, &p] {
+                if (!reuse) {
+                    p.ReleaseHost();
+                    if (replacement) {
+                        std::swap(p.host, replacement->host);
+                        p.silent_input = std::move(replacement->silent_input);
+                    }
+                }
+                if (p.input_stream && p.host) {
+                    p.host->DrainInputSamples(0x10000);
+                }
+                p.channels = channels;
+                p.format = format;
+                p.open = open;
+                p.engaged = engaged;
+                p.faulted = faulted;
+            };
+        });
+    capture.State([&p] { return p.sink.GetSystemChannels(); },
+                  [&p](u32 channels) { p.sink.RestoreSystemChannels(channels); });
+    capture.Copy(p.frame_bytes, p.slots, p.consumer, p.data_mode, p.threshold, p.gain, p.counters);
 }
 
 bool SysmixOutput::IsOwnedBy(const Kernel::KProcess* process) const {

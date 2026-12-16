@@ -65,7 +65,9 @@ public:
     /// A save or a load of a slot calls it before it takes the store's lock: the pass that runs
     /// ends after the commit of its round, and the next pass comes one interval later. Returns
     /// what the pre-fill did, for the report.
-    nlohmann::json End(const char* why);
+    nlohmann::json End(const char* why, bool hold = false);
+    /// End with hold blocks new passes through a load. Only resume a usable session.
+    void Resume();
 
     /// Deletes the tables of the pre-fill and starts a cleanup of the store, which takes out the
     /// pages that no slot uses. A save or a load calls it at its end: after a save, the cleanup
@@ -83,6 +85,8 @@ private:
     using Clock = std::chrono::steady_clock;
 
     void Run(std::stop_token stop, std::filesystem::path root);
+    void RunPass(std::stop_token stop, const std::filesystem::path& store_root, u64 seen_ends,
+                 u32& pass);
     /// Waits until `until` or a stop, or an End meanwhile. True at `until`.
     bool WaitUntil(std::stop_token stop, Clock::time_point until, u64 seen_ends);
     nlohmann::json Report(const char* why, Clock::time_point asked);
@@ -97,6 +101,7 @@ private:
     bool started{};
     bool ended{};       ///< Stop ended the passes
     bool running_pass{};
+    bool held{};
     u64 ends{};         ///< End calls in this session
     std::stop_source pass_stop;
     Clock::time_point start_time;

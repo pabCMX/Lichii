@@ -112,6 +112,10 @@ bool StateFile::Write(const std::filesystem::path& path, std::string& error,
     std::vector<std::span<const u8>> pieces;
     u64 total = 0;
     for (const auto& [name, chunk] : chunks) {
+        if (chunk.bytes.size() > MaxFileBytes - total) {
+            error = "the chunks of the file are too large";
+            return false;
+        }
         pieces.push_back(chunk.bytes);
         total += chunk.bytes.size();
     }
@@ -177,7 +181,7 @@ bool StateFile::Write(const std::filesystem::path& path, std::string& error,
             file.write(reinterpret_cast<const char*>(frame.data()),
                        static_cast<std::streamsize>(frame.size()));
         }
-        file.flush();
+        file.close();
         if (!file) {
             error = fmt::format("cannot write {}", temporary.generic_string());
             return false;

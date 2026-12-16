@@ -10,6 +10,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -38,6 +39,7 @@ struct ChannelState;
 
 class GPU;
 class MemoryManager;
+struct WaitingState;
 
 enum class SubmissionMode : u32 {
     IncreasingOld = 0,
@@ -256,7 +258,8 @@ public:
     /// Puts back a state of SaveWaitingState on a channel with no wait and no queued list (after
     /// DropWaitingState): the lists read their words from guest memory once the acquire is met.
     /// False when the bytes do not fit; the channel is then left with no wait. GPU thread only.
-    bool RestoreWaitingState(std::span<const u8> bytes);
+    bool RestoreWaitingState(std::span<const u8> bytes, bool apply = true,
+                             std::shared_ptr<WaitingState>* prepared = nullptr);
     /// A save state load replaces what the channel waits for: drops the queued lists, the
     /// position, the pending acquire and its waiter slot, and a list copy wait. Parked split
     /// methods go too when the channel had something queued or a wait. GPU thread only.
@@ -294,6 +297,8 @@ private:
         DmaPusher* previous;
     };
     void LogBadCommands(std::string_view what, size_t batch_offset = 0);
+
+    void ApplyWaitingState(WaitingState& state);
 
     static bool IsMemoryWriter(const Engines::EngineInterface& engine, Engines::EngineTypes type,
                                u32 method);
@@ -416,6 +421,12 @@ public:
 
     std::deque<CommandList> dma_pushbuffer; ///< Queue of command lists to be processed
     std::size_t dma_pushbuffer_subindex{};  ///< Index within a command list within the pushbuffer
+
+    // Both fields start at 13 bits. Each increment consumes one word of the count.
+    static bool FitsCommandHeader(u32 method, u32 count) {
+        constexpr u32 max_field = (1U << 13) - 1;
+        return count <= max_field && method <= 2 * max_field - count;
+    }
 
     struct DmaState {
         u32 method;            ///< Current method

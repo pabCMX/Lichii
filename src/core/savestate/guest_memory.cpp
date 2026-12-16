@@ -152,7 +152,8 @@ std::vector<MapRun> HostMap(System& system, Kernel::KProcess& process) {
     for (const MapBlock& block : MemoryMap(process)) {
         const auto permission = static_cast<Kernel::KMemoryPermission>(block.permission);
         const u64 tag = (True(permission & Kernel::KMemoryPermission::UserRead) ? HostMapRead : 0) |
-                        (True(permission & Kernel::KMemoryPermission::UserWrite) ? HostMapWrite : 0);
+                        (True(permission & Kernel::KMemoryPermission::UserWrite) ? HostMapWrite : 0) |
+                        (block.executable ? HostMapExecute : 0);
         for (u64 address = block.address; address < block.address + block.size;
              address += Memory::LICHII_PAGESIZE) {
             // The entry holds the host address of the page less the page's own address.
@@ -205,8 +206,11 @@ void ForJoinedUnmapRuns(const MapChange& change, Unmap&& unmap) {
 
 } // Anonymous namespace
 
-void ApplyHostMap(System& system, Kernel::KProcess& process,
-                  const MapChange& change, std::span<const MapRun> result) {
+void ApplyHostMap(System& system, Kernel::KProcess& process, const MapChange& change,
+                  std::span<const MapRun> result, size_t* mapped) {
+#ifdef _WIN32
+    const Common::HostMemory::MappingRestore restoring{system.DeviceMemory().buffer};
+#endif
     auto& memory = process.GetMemory();
     auto& table = process.GetPageTable().GetImpl();
     ForJoinedUnmapRuns(change, [&](u64 address, u64 size) {
@@ -239,9 +243,26 @@ void ApplyHostMap(System& system, Kernel::KProcess& process,
         if ((run.tag & HostMapWrite) != 0) {
             permission |= Common::MemoryPermission::Write;
         }
+#if defined(HAS_NCE) || defined(HAS_HYPERVISOR)
+        if ((run.tag & HostMapExecute) != 0) {
+            permission |= Common::MemoryPermission::Execute;
+        }
+#endif
         memory.MapMemoryRegion(table, Common::ProcessAddress{run.address}, run.size,
                                Common::PhysicalAddress{DramMemoryMap::Base + run.target},
                                permission, false);
+        if (mapped) {
+            ++*mapped;
+        }
+    }
+    for (const auto& watch : process.GetWatchpoints()) {
+        if (watch.type != Kernel::DebugWatchpointType::None) {
+            const u64 mask = Memory::LICHII_PAGESIZE - 1;
+            for (u64 page = GetInteger(watch.start_address) & ~mask;
+                 page < GetInteger(watch.end_address); page += Memory::LICHII_PAGESIZE) {
+                memory.MarkRegionDebug(Common::ProcessAddress{page}, Memory::LICHII_PAGESIZE, true);
+            }
+        }
     }
     if (change.unmap.empty() && left.empty()) {
         return;
@@ -272,6 +293,28 @@ void ApplyHostMap(System& system, Kernel::KProcess& process,
             cached_size += Memory::LICHII_PAGESIZE;
         }
         protect();
+    }
+}
+
+void RestoreHostTranslations(System& system, Kernel::KProcess& process,
+                             std::span<const MapRun> changed,
+                             std::span<const MapRun> removed) noexcept {
+    auto& entries = process.GetPageTable().GetImpl().entries;
+    const auto backing =
+        reinterpret_cast<uintptr_t>(system.DeviceMemory().buffer.BackingBasePointer());
+    for (const auto& run : changed) {
+        entries.ZeroRegion(run.address >> Memory::LICHII_PAGEBITS,
+                           (run.address + run.size) >> Memory::LICHII_PAGEBITS);
+    }
+    // Unmap clears entries without decommitting their storage.
+    for (const auto& run : removed) {
+        const auto pointer = backing + run.target - run.address;
+        for (u64 address = run.address; address < run.address + run.size;
+             address += Memory::LICHII_PAGESIZE) {
+            entries.GetUnchecked(address >> Memory::LICHII_PAGEBITS)
+                .Store(false, Common::PageType::Memory,
+                       Common::PageTable::PageEntryData::INVALID_BLOCK_ID, pointer);
+        }
     }
 }
 

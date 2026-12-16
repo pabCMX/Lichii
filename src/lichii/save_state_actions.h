@@ -33,6 +33,17 @@ enum class Start {
     return running && !busy;
 }
 
+struct WakeAction {
+    bool queued;
+    bool resume;
+};
+
+[[nodiscard]] constexpr WakeAction AfterWake(bool queued, bool auto_paused, bool in_background,
+                                             bool pause_background) {
+    const bool keep_paused = in_background && pause_background;
+    return {queued && keep_paused, auto_paused && !keep_paused};
+}
+
 /// What a load of a slot does. has_state: the slot has a state on disk.
 [[nodiscard]] constexpr Start ForLoad(bool running, bool busy, bool has_state) {
     if (!Ready(running, busy)) {

@@ -6,11 +6,11 @@
 
 #include <algorithm>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
 #include <optional>
-#include <set>
 #include <span>
 #include <string>
 #include <utility>
@@ -18,7 +18,7 @@
 
 #include <fmt/format.h>
 
-#include "common/logging.h"
+#include "common/memory_detect.h"
 #include "core/core.h"
 #include "video_core/control/channel_state.h"
 #include "video_core/engines/engine_interface.h"
@@ -49,7 +49,14 @@ using VideoCommon::GpuTrace::ChannelRecord;
 using VideoCommon::GpuTrace::Record;
 using VideoCommon::GpuTrace::RecordType;
 using VideoCommon::GpuTrace::StateAccess;
+using VideoCommon::GpuTrace::StateKind;
 using VideoCommon::GpuTrace::StateRecord;
+
+struct SamplesRecord {
+    StateRecord header{static_cast<u32>(StateKind::SamplesCounter), -1};
+    u64 active{};
+    u64 total{};
+};
 
 /// Calls func for each engine of a channel.
 template <typename Func>
@@ -80,57 +87,19 @@ void Settle(Tegra::GPU& gpu) {
     }
 }
 
-/// A composite GPURender plays queues the back's frame tick as a sync request, and fence work can
-/// reach a present's fences, so a few rounds can be needed. More than this is a chain that does
-/// not end.
-constexpr int MaxSettleRounds = 8;
-/// How long the settle waits for the present thread to be idle.
+using Clock = std::chrono::steady_clock;
 constexpr std::chrono::milliseconds PresentWaitLimit{2000};
 
-/// The GPU at a stable point for a save state, on the GPU thread with the split's back drained.
-/// No frame of the old machine can reach the screen once no sync request is queued, the
-/// scheduler's worker ran every command recorded so far (Present records the frame's enqueue
-/// there), the present queue is empty and the present thread holds no frame. First the present
-/// thread must be idle, before anything that takes a frame or submits: a stalled present holds
-/// frames and the submit lock and would block the stop. Then the sync requests run (a present
-/// whose fences were all reached composites, a present still waiting registers its syncpoint
-/// actions, a frame tick runs) and GPURender plays every packet, in rounds. With `fence_limit`
-/// each round first runs the fence work (RasterizerInterface::WaitFenceWork, which ends with the
-/// scheduler's Finish), the rounds end when a fence round leaves no sync request, and the present
-/// thread must be idle again with no syncpoint action left. False when a wait runs out or the
-/// rounds do not end: the work is then still pending.
-bool SettleGpu(Core::System& system, std::optional<std::chrono::milliseconds> fence_limit) {
-    auto& gpu = system.GPU();
-    auto& split = GpuSplit::Get();
-    split.WaitRenderIdle();
-    if (!gpu.Renderer().WaitPresent(PresentWaitLimit)) {
+/// Leave sync requests to their queued GPU ticks. A request can start a composite that
+/// waits for a free frame and posts work beyond the stop deadline.
+bool WaitIdle(Tegra::GPU& gpu, Clock::time_point deadline) {
+    if (!GpuSplit::Get().WaitRenderIdle(deadline) || gpu.HasSyncRequests()) {
         return false;
     }
-    for (int round = 0; round < MaxSettleRounds; ++round) {
-        if (fence_limit) {
-            bool done = true;
-            split.Run([&system, &done, limit = *fence_limit] {
-                if (auto* rasterizer = system.GPU().Renderer().ReadRasterizer()) {
-                    done = rasterizer->WaitFenceWork(limit);
-                }
-            });
-            if (!done) {
-                return false;
-            }
-        }
-        if (!gpu.HasSyncRequests()) {
-            return !fence_limit || (gpu.Renderer().WaitPresent(PresentWaitLimit) &&
-                                    !system.Host1x().GetSyncpointManager().HasPendingActions());
-        }
-        split.Run([&gpu] {
-            gpu.TickWork();
-            GpuSplit::Get().WaitRender();
-        });
-        split.WaitRenderIdle();
-    }
-    LOG_WARNING(HW_GPU, "Save state: GPU sync requests still queued after {} rounds",
-                MaxSettleRounds);
-    return false;
+    const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now());
+    return remaining.count() > 0 &&
+           gpu.Renderer().WaitPresent((std::min)(PresentWaitLimit, remaining)) &&
+           Clock::now() < deadline && !gpu.HasSyncRequests();
 }
 
 /// The native order runs of the last Load (StateKind::NativeOrderPages), which RestoreNativeOrder
@@ -176,6 +145,10 @@ std::optional<std::vector<std::pair<DAddr, u64>>> ReadNativeOrder(const Record& 
         u64 pair[2];
         std::memcpy(pair, in, sizeof(pair));
         in += sizeof(pair);
+        constexpr u64 limit = u64{1} << Tegra::MaxwellDeviceTraits::device_virtual_bits;
+        if (pair[0] >= limit || !pair[1] || pair[1] > limit - pair[0]) {
+            return std::nullopt;
+        }
         addr = pair[0];
         size = pair[1];
     }
@@ -192,13 +165,40 @@ void DropChannelWaits(Tegra::GPU& gpu) {
 
 } // Anonymous namespace
 
+void RunOnGpuBack(const std::function<void()>& step) {
+    std::exception_ptr failure;
+    GpuSplit::Get().Run([&] {
+        try {
+            step();
+        } catch (...) {
+            failure = std::current_exception();
+        }
+    });
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+}
+
 bool WaitFenceWork(Core::System& system, std::chrono::milliseconds limit) {
-    return SettleGpu(system, limit);
+    auto& gpu = system.GPU();
+    const auto deadline = Clock::now() + limit;
+    if (!WaitIdle(gpu, deadline)) {
+        return false;
+    }
+    bool done = true;
+    RunOnGpuBack([&] {
+        if (auto* rasterizer = gpu.Renderer().ReadRasterizer()) {
+            const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now());
+            done = left.count() > 0 && rasterizer->WaitFenceWork(left);
+        }
+    });
+    return done && WaitIdle(gpu, deadline) &&
+           !system.Host1x().GetSyncpointManager().HasPendingActions();
 }
 
 VideoCore::SamplesCounterState SamplesCounter(Core::System& system) {
     VideoCore::SamplesCounterState state;
-    GpuSplit::Get().Run([&system, &state] {
+    RunOnGpuBack([&system, &state] {
         if (auto* rasterizer = system.GPU().Renderer().ReadRasterizer(); rasterizer != nullptr) {
             state = rasterizer->SamplesCounter();
         }
@@ -219,17 +219,19 @@ ParkedSplits ParkedSplitsNow(Core::System& system) {
 
 VideoCore::GuestImageStats FlushImages(Core::System& system) {
     VideoCore::GuestImageStats stats;
-    GpuSplit::Get().Run([&system, &stats] {
-        if (auto* rasterizer = system.GPU().Renderer().ReadRasterizer(); rasterizer != nullptr) {
-            stats = rasterizer->FlushGuestImages();
-        }
+    RunOnGpuBack([&] {
+        GpuSplit::Get().LendRender([&] {
+            if (auto* rasterizer = system.GPU().Renderer().ReadRasterizer()) {
+                stats = rasterizer->FlushGuestImages();
+            }
+        });
     });
     return stats;
 }
 
 void RestoreNativeOrder(Core::System& system) {
     const auto native_order = std::exchange(g_loaded_native_order, {});
-    GpuSplit::Get().Run([&system, &native_order] {
+    RunOnGpuBack([&system, &native_order] {
         if (auto* rasterizer = system.GPU().Renderer().ReadRasterizer(); rasterizer != nullptr) {
             // Guest memory holds the save's bytes: those in the native GOB order with no image
             // over them are those of the save.
@@ -246,12 +248,31 @@ std::vector<Tegra::SuspendedChannelView> SuspendedChannelsNow(Core::System& syst
     return system.GPU().SuspendedChannelsNow();
 }
 
-void RunAtBoundary(Core::System& system, std::function<void()> func) {
-    system.GPU().RunAtBoundary([&system, func = std::move(func)] {
-        // What does not settle here the stop sees: a syncpoint action at its check, and queued
-        // sync requests at its fence work (WaitFenceWork).
-        (void)SettleGpu(system, std::nullopt);
-        func();
+bool ReadyAtBoundary(Core::System& system, Clock::time_point deadline) {
+    if (!WaitIdle(system.GPU(), deadline)) {
+        return false;
+    }
+    bool ready{};
+    RunOnGpuBack([&] {
+        GpuSplit::Get().LendRender([&] {
+            auto* rasterizer = system.GPU().Renderer().ReadRasterizer();
+            ready = !rasterizer || rasterizer->CanAdvanceState(false);
+        });
+    });
+    return ready && Clock::now() < deadline;
+}
+
+bool RunAtBoundary(Core::System& system, std::chrono::steady_clock::time_point deadline,
+                   std::function<void(bool, std::exception_ptr)> func) {
+    return system.GPU().RunAtBoundary([&system, deadline, func = std::move(func)] {
+        bool ready = false;
+        std::exception_ptr failure;
+        try {
+            ready = ReadyAtBoundary(system, deadline);
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        func(ready, failure);
     });
 }
 
@@ -309,11 +330,17 @@ bool Save(Core::System& system, const std::filesystem::path& file, std::string& 
     }
     StateAccess::CaptureGlobals(writer, any_channel, system.Host1x().GetSyncpointManager());
     std::vector<std::pair<DAddr, u64>> native_order;
-    GpuSplit::Get().Run([&system, &native_order] {
+    SamplesRecord samples;
+    RunOnGpuBack([&system, &native_order, &samples] {
         if (auto* rasterizer = system.GPU().Renderer().ReadRasterizer(); rasterizer != nullptr) {
             native_order = rasterizer->NativeOrderRuns();
+            if (const auto count = rasterizer->SaveSamplesCounter()) {
+                samples.active = 1;
+                samples.total = *count;
+            }
         }
     });
+    writer.WritePod(RecordType::State, samples);
     WriteNativeOrder(writer, native_order);
     writer.Write(RecordType::SnapshotEnd, std::span<const u8>{});
     if (!writer.Finish()) {
@@ -323,76 +350,129 @@ bool Save(Core::System& system, const std::filesystem::path& file, std::string& 
     return true;
 }
 
-std::string CheckLoad(Core::System& system, const std::filesystem::path& file) {
+struct GpuSnapshot {
+    std::vector<Record> states;
+    std::map<s32, StateAccess::PreparedChannel> prepared;
+    std::vector<std::pair<DAddr, u64>> native_order;
+    std::optional<u64> samples;
+};
+
+std::string CheckLoad(Core::System& system, const std::filesystem::path& file,
+                      std::shared_ptr<GpuSnapshot>* result) {
     VideoCommon::GpuTrace::Reader reader{file};
     if (!reader.Error().empty()) {
         return reader.Error();
     }
-    // Each channel with the address space it is bound to.
-    std::map<s32, u32> saved;
-    bool complete = false;
-    while (auto record = reader.Next()) {
-        if (record->type == RecordType::Channel &&
-            VideoCommon::GpuTrace::HasPayload(*record, sizeof(ChannelRecord))) {
-            const auto& channel = record->As<ChannelRecord>();
-            saved.emplace(channel.bind_id, channel.address_space);
-        } else if (record->type == RecordType::SnapshotEnd) {
-            complete = true;
-            break;
+    if (reader.Version() != VideoCommon::GpuTrace::FormatVersion) {
+        return "the GPU state format has changed";
+    }
+    auto snapshot = std::make_shared<GpuSnapshot>();
+    // All three engines of every channel keep their buffers until the load commits.
+    u64 upload_budget = Common::GetMemInfo().TotalPhysicalMemory;
+    if (!upload_budget) {
+        upload_budget = u64{1} << 32;
+    }
+    const auto live = LiveChannels(system.GPU());
+    auto* any_channel = live.empty() ? nullptr : live.back().get();
+    auto& syncpoints = system.Host1x().GetSyncpointManager();
+    // Read in CaptureChannel and CaptureGlobals order. Every record must occur exactly once.
+    const auto read_state = [&](StateKind kind, Tegra::Control::ChannelState* channel = nullptr) {
+        auto record = reader.Next();
+        if (!record || record->type != RecordType::State ||
+            !VideoCommon::GpuTrace::HasPayload(*record, sizeof(StateRecord))) {
+            return false;
+        }
+        const auto& header = record->As<StateRecord>();
+        if (header.kind != static_cast<u32>(kind) ||
+            header.channel != (channel ? channel->bind_id : -1)) {
+            return false;
+        }
+        if (kind == StateKind::SamplesCounter) {
+            if (record->payload.size() != sizeof(SamplesRecord)) {
+                return false;
+            }
+            const auto& samples = record->As<SamplesRecord>();
+            if (samples.active) {
+                snapshot->samples = samples.total;
+            }
+            return samples.active <= 1;
+        }
+        if (kind == StateKind::NativeOrderPages) {
+            auto runs = ReadNativeOrder(*record);
+            if (!runs) {
+                return false;
+            }
+            snapshot->native_order = std::move(*runs);
+            return true;
+        }
+        auto* prepared = channel ? &snapshot->prepared[header.channel] : nullptr;
+        if (!StateAccess::Restore(*record, reader.Version(), channel, any_channel, syncpoints,
+                                  false, prepared, &upload_budget)) {
+            return false;
+        }
+        snapshot->states.push_back(std::move(*record));
+        return true;
+    };
+    for (const auto& channel : live) {
+        const auto record = reader.Next();
+        if (!record || record->type != RecordType::Channel ||
+            record->payload.size() != sizeof(ChannelRecord)) {
+            return "a GPU channel record is missing or damaged";
+        }
+        const auto& saved = record->As<ChannelRecord>();
+        if (saved.bind_id != channel->bind_id ||
+            saved.address_space != AddressSpaceId(system, *channel->memory_manager)) {
+            return "the GPU channels or their address spaces are not those of the save";
+        }
+        if (!read_state(StateKind::Pusher, channel.get()) ||
+            !read_state(StateKind::Maxwell3D, channel.get()) ||
+            !read_state(StateKind::KeplerCompute, channel.get()) ||
+            (!StateAccess::HasSharedMacros(*channel) &&
+             !read_state(StateKind::Macros, channel.get())) ||
+            !read_state(StateKind::Uploads, channel.get()) ||
+            !read_state(StateKind::Fermi2D, channel.get()) ||
+            !read_state(StateKind::MaxwellDMA, channel.get()) ||
+            !read_state(StateKind::KeplerMemory, channel.get())) {
+            return fmt::format("missing or damaged state for GPU channel {}", channel->bind_id);
         }
     }
-    if (!complete) {
-        return fmt::format("{} is cut short: {}", file.generic_string(), reader.Error());
+    if ((any_channel && StateAccess::HasSharedMacros(*any_channel) &&
+         !read_state(StateKind::MacroContext)) ||
+        !read_state(StateKind::QmdStates) || !read_state(StateKind::Syncpoints) ||
+        !read_state(StateKind::SemaphoreRegions) || !read_state(StateKind::DirectReleaseWords) ||
+        !read_state(StateKind::SamplesCounter) || !read_state(StateKind::NativeOrderPages)) {
+        return "a global GPU state record is missing or damaged";
     }
-    std::map<s32, u32> live;
-    for (const auto& channel : LiveChannels(system.GPU())) {
-        live.emplace(channel->bind_id, AddressSpaceId(system, *channel->memory_manager));
+    for (const auto type : {RecordType::SnapshotEnd, RecordType::End}) {
+        const auto end = reader.Next();
+        if (!end || end->type != type || !end->payload.empty()) {
+            return "the GPU state has no valid end marker";
+        }
     }
-    if (live != saved) {
-        return "the GPU channels or their address spaces are not those of the save";
+    if (result) {
+        // No engine allocation until every channel fits the shared budget.
+        for (auto& [id, channel] : snapshot->prepared) {
+            channel.PrepareUploads();
+        }
+        *result = std::move(snapshot);
     }
     return {};
 }
 
 bool Load(Core::System& system, const std::filesystem::path& file, std::string& error) {
-    auto& gpu = system.GPU();
-    VideoCommon::GpuTrace::Reader reader{file};
-    if (!reader.Error().empty()) {
-        error = reader.Error();
-        return false;
-    }
-    std::vector<Record> states;
-    std::set<s32> saved_channels;
-    bool complete = false;
-    while (auto record = reader.Next()) {
-        if (record->type == RecordType::Channel &&
-            VideoCommon::GpuTrace::HasPayload(*record, sizeof(ChannelRecord))) {
-            saved_channels.insert(record->As<ChannelRecord>().bind_id);
-        } else if (record->type == RecordType::State) {
-            states.push_back(std::move(*record));
-        } else if (record->type == RecordType::SnapshotEnd) {
-            complete = true;
-            break;
-        }
-    }
-    if (!complete) {
-        error = fmt::format("{} is cut short: {}", file.generic_string(), reader.Error());
-        return false;
-    }
+    std::shared_ptr<GpuSnapshot> snapshot;
+    error = CheckLoad(system, file, &snapshot);
+    return error.empty() && Load(system, *snapshot, error);
+}
 
-    std::map<s32, Tegra::Control::ChannelState*> channels;
-    Tegra::Control::ChannelState* any_channel = nullptr;
+bool Load(Core::System& system, GpuSnapshot& snapshot, std::string& error) {
+    auto& gpu = system.GPU();
     const auto live = LiveChannels(gpu);
+    std::map<s32, Tegra::Control::ChannelState*> channels;
     for (const auto& channel : live) {
         channels.emplace(channel->bind_id, channel.get());
-        any_channel = channel.get();
     }
-    for (const s32 id : saved_channels) {
-        if (!channels.contains(id)) {
-            error = fmt::format("GPU channel {} of the state does not exist now", id);
-            return false;
-        }
-    }
+    auto* any_channel = live.empty() ? nullptr : live.back().get();
 
     // Presents of the time before the load that wait for the renderer's owner do not show.
     gpu.DropDueComposites();
@@ -407,28 +487,13 @@ bool Load(Core::System& system, const std::filesystem::path& file, std::string& 
     // The state's Pusher records put back the waits that it carries.
     DropChannelWaits(gpu);
     auto& syncpoints = system.Host1x().GetSyncpointManager();
-    // Without a NativeOrderPages record, the list of native order runs stays empty.
-    std::vector<std::pair<DAddr, u64>> native_order;
-    g_loaded_native_order.clear();
-    for (const Record& state : states) {
-        if (!VideoCommon::GpuTrace::HasPayload(state, sizeof(StateRecord))) {
-            error = "a GPU state record is damaged";
-            return false;
-        }
+    for (const Record& state : snapshot.states) {
         const auto& header = state.As<StateRecord>();
-        if (header.kind ==
-            static_cast<u32>(VideoCommon::GpuTrace::StateKind::NativeOrderPages)) {
-            auto runs = ReadNativeOrder(state);
-            if (!runs) {
-                error = "the native order record of the GPU state is damaged";
-                return false;
-            }
-            native_order = std::move(*runs);
-            continue;
-        }
         const auto it = channels.find(header.channel);
         auto* const channel = it != channels.end() ? it->second : nullptr;
-        if (!StateAccess::Restore(state, reader.Version(), channel, any_channel, syncpoints)) {
+        auto* prepared = channel ? &snapshot.prepared.at(header.channel) : nullptr;
+        if (!StateAccess::Restore(state, VideoCommon::GpuTrace::FormatVersion, channel, any_channel,
+                                  syncpoints, true, prepared)) {
             error = fmt::format("the GPU state record of kind {} for channel {} does not fit",
                                 header.kind, header.channel);
             return false;
@@ -447,14 +512,17 @@ bool Load(Core::System& system, const std::filesystem::path& file, std::string& 
     for (Tegra::Control::ChannelState* channel : waiting) {
         gpu.MarkSuspendedChannel(channel->bind_id);
     }
-    g_loaded_native_order = std::move(native_order);
+    g_loaded_native_order = std::move(snapshot.native_order);
     // The rasterizer gets the constant buffer bindings of the restored state, every dirty flag
     // is set, and GPURender's copy of the registers starts over, so the next draw takes all its
     // state from the registers.
-    GpuSplit::Get().Run([&] {
-        for (const s32 id : saved_channels) {
-            gpu.BindChannel(id);
-            StateAccess::Rebind(*channels.at(id));
+    RunOnGpuBack([&] {
+        if (auto* rasterizer = gpu.Renderer().ReadRasterizer()) {
+            rasterizer->RestoreSamplesCounter(snapshot.samples);
+        }
+        for (const auto& channel : live) {
+            gpu.BindChannel(channel->bind_id);
+            StateAccess::Rebind(*channel);
         }
     });
     return true;

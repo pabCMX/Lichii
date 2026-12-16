@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <mutex>
 #include <optional>
@@ -62,6 +63,9 @@ public:
     /// the kernel that owns it still runs. The next boot would otherwise free it into its own.
     void DropPendingProcess();
     void OperationModeChanged();
+    bool IsDockedAtStop() const {
+        return m_docked.load(std::memory_order_relaxed);
+    }
     /// A HOME button press from the frontend (hotkey), as the controller's HOME button sends.
     void PressHomeButton();
 
@@ -76,7 +80,7 @@ private:
     std::condition_variable m_cv;
 
     WindowSystem* m_window_system{};
-    bool m_docked{}; // console mode the applets were last told about
+    std::atomic<bool> m_docked{}; // console mode the applets were last told about
 
     FrontendAppletParameters m_pending_parameters{};
     std::unique_ptr<Process> m_pending_process{};

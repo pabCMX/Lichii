@@ -9,7 +9,6 @@
 #include "core/core.h"
 #include "core/savestate/manager.h"
 #include "core/savestate/store_prefill.h"
-#include "video_core/savestate/gpu_state.h"
 
 namespace Core::SaveState {
 
@@ -27,9 +26,7 @@ double WaitFenceWork(System& system, StopPoint& stop) {
         return 0.0;
     }
     const auto start = Clock::now();
-    bool done = true;
-    stop.OnGpuThread([&] { done = VideoCore::SaveState::WaitFenceWork(system, FenceWaitLimit); });
-    if (!done) {
+    if (!stop.DrainFences(start + FenceWaitLimit)) {
         throw Refusal{Refusal::Kind::Busy,
                       fmt::format("the GPU did not come to rest: its fence work took over {} s, or "
                                   "it still had work queued or a syncpoint action waiting",
@@ -44,9 +41,8 @@ Manager::Manager(System& system_)
 Manager::~Manager() = default;
 
 void Manager::Start() {
-    gate.Start();
     std::scoped_lock lock{operation};
-    started = true;
+    started = gate.Start();
 }
 
 void Manager::Stop() {
@@ -59,10 +55,14 @@ void Manager::Stop() {
     gate.Stop();
 }
 
+void Manager::AfterShutdown() {
+    gate.Reset();
+}
+
 std::unique_lock<std::mutex> Manager::FileSession() {
     std::unique_lock lock{operation};
     if (!started) {
-        throw std::runtime_error{"no game is running"};
+        throw std::runtime_error{"the save state service gate is not available"};
     }
     if (!system.IsMulticore()) {
         throw std::runtime_error{"save states need multicore CPU emulation"};

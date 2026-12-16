@@ -24,12 +24,12 @@ class StorePrefill;
 /// thread ran its pending work and the pending read downloads landed (downloads and query
 /// reports to guest memory, syncpoint signals to kernel events). The fence thread is outside
 /// the stop: without the wait its work can write guest memory while a save reads it or after
-/// a load wrote it. Returns the time in ms. Throws a Refusal of kind Busy when the GPU needs
-/// more than 5 s.
+/// a load wrote it. The fence and present waits share a five second budget. A submitted driver
+/// call can delay the Busy refusal until it returns.
 double WaitFenceWork(System& system, StopPoint& stop);
 
 /// A save or a load that was refused for a reason that a frontend tells the player. The other
-/// refusals are plain std::runtime_error. In each case the machine runs on unchanged.
+/// refusals are plain std::runtime_error.
 class Refusal : public std::runtime_error {
 public:
     enum class Kind {
@@ -64,6 +64,8 @@ public:
     /// It waits for a save or a load that runs, and each later one is refused until the next
     /// Start.
     void Stop();
+    /// After the kernel shut down: the gate forgets the loop threads that ended with it.
+    void AfterShutdown();
 
     [[nodiscard]] ServiceGate& Gate() {
         return gate;
