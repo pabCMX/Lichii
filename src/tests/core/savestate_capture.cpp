@@ -116,6 +116,29 @@ TEST_CASE("The images of nx2:gsv read back from their bytes, but not with a deco
     CHECK(!reads_back(read));
 }
 
+// A GameChat camera image (1211) has a mutex of its own, which picks the camera path of
+// 426/428. A load gives it a new one, with the mapping state of the save.
+TEST_CASE("A camera image of nx2:gsv reads back with a mutex and its GPU mappings",
+          "[savestate]") {
+    using Image = Service::Nx2NativeObjects::Image;
+    std::map<u32, Image> images;
+    images[1].decoder_mutex = std::make_shared<std::mutex>();
+    images[1].primary = Image::Primary::Borrowed;
+    images[1].alias_gpu_vas = {0xB000000000ULL};
+    images[2].size = 0x1000;
+    Common::SaveState::Packer out;
+    Pack(out, images);
+    Common::SaveState::Unpacker in{out.bytes};
+    std::map<u32, Image> read;
+    REQUIRE(Unpack(in, read));
+    REQUIRE(in.Done());
+    CHECK(read[1].decoder_mutex != nullptr);
+    CHECK(read[1].decoder_mutex != images[1].decoder_mutex);
+    CHECK(read[1].primary == Image::Primary::Borrowed);
+    CHECK(read[1].alias_gpu_vas == images[1].alias_gpu_vas);
+    CHECK(read[2].decoder_mutex == nullptr);
+}
+
 // A raw block is searched for words that look like addresses of the saving process. A buffer
 // of counts or bits must not be: a number can have the value of an address.
 TEST_CASE("A buffer with no address in it goes to a file as plain bytes", "[savestate]") {

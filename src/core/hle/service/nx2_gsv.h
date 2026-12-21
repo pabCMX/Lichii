@@ -2059,8 +2059,8 @@ struct Nx2NativeObjects {
         Primary primary{};
         std::vector<u64> alias_gpu_vas; // extra GPU VAs when 426 maps the image simultaneously
 
-        /// A save state for a later boot: every member but the mutex, which is an object of
-        /// this process.
+        /// A save state for a later boot: every member, and for the mutex only whether the
+        /// image has one. A GameChat camera image (1211) gets a new mutex at the load.
         friend void Pack(Common::SaveState::Packer& out, const Image& image) {
             Pack(out, image.memory);
             Pack(out, image.preference);
@@ -2071,6 +2071,7 @@ struct Nx2NativeObjects {
             Pack(out, image.decoder);
             Pack(out, image.gpu_read);
             Pack(out, image.pitch_frame);
+            Pack(out, image.decoder_mutex != nullptr);
             Pack(out, image.owns_backing);
             Pack(out, image.primary);
             Pack(out, image.alias_gpu_vas);
@@ -2078,13 +2079,19 @@ struct Nx2NativeObjects {
         /// Fails for a decoder image: its mutex belongs to a movie session, and a movie
         /// session is not loaded from a file.
         friend bool Unpack(Common::SaveState::Unpacker& in, Image& image) {
-            return Unpack(in, image.memory) && Unpack(in, image.preference) &&
-                   Unpack(in, image.size) && Unpack(in, image.count) &&
-                   Unpack(in, image.offset) && Unpack(in, image.window_pool) &&
-                   Unpack(in, image.decoder) && Unpack(in, image.gpu_read) &&
-                   Unpack(in, image.pitch_frame) && Unpack(in, image.owns_backing) &&
-                   Unpack(in, image.primary) && image.primary <= Primary::Owned &&
-                   Unpack(in, image.alias_gpu_vas) && !image.decoder;
+            bool has_mutex{};
+            if (!Unpack(in, image.memory) || !Unpack(in, image.preference) ||
+                !Unpack(in, image.size) || !Unpack(in, image.count) ||
+                !Unpack(in, image.offset) || !Unpack(in, image.window_pool) ||
+                !Unpack(in, image.decoder) || !Unpack(in, image.gpu_read) ||
+                !Unpack(in, image.pitch_frame) || !Unpack(in, has_mutex) ||
+                !Unpack(in, image.owns_backing) || !Unpack(in, image.primary) ||
+                image.primary > Primary::Owned || !Unpack(in, image.alias_gpu_vas) ||
+                image.decoder) {
+                return false;
+            }
+            image.decoder_mutex = has_mutex ? std::make_shared<std::mutex>() : nullptr;
+            return true;
         }
     };
     std::mutex mutex;
@@ -5402,7 +5409,7 @@ public:
     void CaptureHostState(Core::SaveState::HostCapture& capture) override {
         std::scoped_lock lk{m_objects->mutex};
         capture.Copy(m_objects->memories, m_objects->images, m_objects->next_memory,
-                     m_objects->next_image);
+                     m_objects->next_image, m_objects->next_alias_va, m_objects->active_aliases);
         capture.Copy(m_address_spaces);
         capture.Object(m_client_handle_registered);
         // The syncpoint pages of the game, as guest addresses, and the two events of that
