@@ -2857,6 +2857,16 @@ public:
                           m_releases->Load({queue});
                       });
         capture.Timer(m_releases->Timer());
+        // The capability bits that the game set (301) and the display rate that it was told.
+        // The next present compares that rate with this boot's settings and signals the bound
+        // refresh-rate events when they differ.
+        capture.State(
+            [this] { return std::array<u64, 2>{m_display_capabilities, m_active_display_hz}; },
+            [this](const std::array<u64, 2>& display) {
+                m_display_capabilities = display[0];
+                m_active_display_hz = static_cast<u32>(display[1]);
+                m_vsync->display_refresh_hz.store(m_active_display_hz, std::memory_order_relaxed);
+            });
     }
 
 private:
