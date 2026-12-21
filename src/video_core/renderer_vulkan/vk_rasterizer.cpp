@@ -5908,6 +5908,7 @@ VideoCore::ListPlaceholders RasterizerVulkan::DropGuestBuffers(bool write_back) 
     RENDER_LEND_RESULT(DropGuestBuffers(write_back))
     // Both save and load drain fence writes before dropping buffers.
     if (!write_back) {
+        pipeline_cache.DropAsyncRuntimeBuilds();
         pipeline_cache.DropGuestShaders();
     }
     VideoCore::ListPlaceholders placeholders;

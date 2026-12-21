@@ -5055,6 +5055,16 @@ void PipelineCache::DrainAsyncRuntimeBuilds() {
     pending_async_snapshot_bytes = 0;
 }
 
+void PipelineCache::DropAsyncRuntimeBuilds() {
+    for (const auto& [key, entry] : async_runtime_builds) {
+        if (entry->activity) {
+            std::scoped_lock lock{entry->activity->mutex};
+            entry->activity->invalidated = true;
+        }
+    }
+    DrainAsyncRuntimeBuilds();
+}
+
 std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
     const VideoCommon::EvictedPointerSlots::Slots* keep_pointers, bool evicted) {
     const VideoCommon::Nx2Profile::Scope profile_scope{

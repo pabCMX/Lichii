@@ -345,6 +345,13 @@ private:
     /// Completes and harvests all pending async runtime builds before shutting down `shader_jobs`.
     void DrainAsyncRuntimeBuilds();
 
+public:
+    /// A save state load: the pending async runtime builds read the guest memory of before the
+    /// load. Each one ends as invalidated, so none goes into the cache.
+    void DropAsyncRuntimeBuilds();
+
+private:
+
     void ApplyKeepPointers(GraphicsEnvironments& environments, const GraphicsPipelineCacheKey& key,
                            const VideoCommon::EvictedPointerSlots::Slots* keep_pointers) const;
 
