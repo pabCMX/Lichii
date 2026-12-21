@@ -4249,14 +4249,60 @@ template <class P>
 std::vector<std::pair<DAddr, u64>> TextureCache<P>::NativeOrderRuns() {
     VideoCommon::GpuSplit::RenderOwned("TextureCache::NativeOrderRuns");
     // The marks the machine would have if every image were deleted now, as a load deletes them:
-    // the marks there are, and the mark each image's deletion leaves.
+    // the marks there are, and the mark each image's deletion leaves. The save wrote every image
+    // back first, the oldest modification first, so where a newer Maxwell-order write lies over
+    // an image's native bytes, guest memory holds the Maxwell bytes and that part gets no mark.
     std::vector<std::pair<DAddr, u64>> runs = native_order_pages.Runs();
     const u64 program_id = Settings::GetCurrentProgramID();
+    std::vector<ImageId> live;
     for (const auto [image_id, image] : slot_images) {
         if (image_id != NULL_IMAGE_ID) {
-            ForEachNativeOrderMark(*image, program_id,
-                                   [&runs](DAddr addr, u64 size) { runs.emplace_back(addr, size); });
+            live.push_back(image_id);
         }
+    }
+    for (const ImageId image_id : live) {
+        const u64 tick = slot_images[image_id].modification_tick;
+        ForEachNativeOrderMark(slot_images[image_id], program_id, [&](DAddr addr, u64 size) {
+            const DAddr end = addr + size;
+            boost::container::small_vector<std::pair<DAddr, DAddr>, 4> newer;
+            const auto add_newer = [&](DAddr begin, DAddr last) {
+                begin = (std::max)(addr, begin);
+                last = (std::min)(end, last);
+                if (begin < last) {
+                    newer.emplace_back(begin, last);
+                }
+            };
+            ForEachImageInRegion(addr, size, [&](ImageId, ImageBase& other) {
+                if (other.info.native_tiling || other.modification_tick <= tick ||
+                    True(other.flags &
+                         (ImageFlagBits::Remapped | ImageFlagBits::GuestReplacedContents))) {
+                    return false;
+                }
+                if (False(other.flags & (ImageFlagBits::Sparse | ImageFlagBits::NonContiguous))) {
+                    add_newer(other.cpu_addr, other.cpu_addr_end);
+                } else if (const auto memory = WriteBackMemory(other)) {
+                    // The device pages that its write-back wrote, as ClearStaleGpu finds them.
+                    for (const auto& [piece_addr, piece_size] :
+                         memory->GetSubmappedRange(other.gpu_addr, other.guest_size_bytes)) {
+                        if (const auto device_addr = memory->GpuToCpuAddress(piece_addr)) {
+                            add_newer(*device_addr, *device_addr + piece_size);
+                        }
+                    }
+                }
+                return false;
+            });
+            std::ranges::sort(newer);
+            DAddr at = addr;
+            for (const auto& [begin, last] : newer) {
+                if (begin > at) {
+                    runs.emplace_back(at, begin - at);
+                }
+                at = (std::max)(at, last);
+            }
+            if (at < end) {
+                runs.emplace_back(at, end - at);
+            }
+        });
     }
     std::ranges::sort(runs);
     return runs;
