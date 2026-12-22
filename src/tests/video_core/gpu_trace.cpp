@@ -9,9 +9,11 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "core/core.h"
 #include "tests/common/temp_dir.h"
@@ -510,4 +512,59 @@ TEST_CASE("A Fermi2D state record also restores the pusher's copy of the destina
     CHECK(restored_dst.width == 640);
     CHECK(restored_dst.height == 360);
     CHECK(restored_dst.Address() == 0x40000);
+}
+
+// The record ends with the macro flags word and the bind pointer. Bit 2 marks the split form:
+// bit 0 is the uploaded compute code, bit 1 the bound compute positions.
+TEST_CASE("A compute state record restores both macro flags, and a check changes neither",
+          "[video_core][gpu_trace][savestate]") {
+    ScopedSystemTestContext context;
+    Core::System system;
+    Tegra::MemoryManager memory_manager{system};
+    Tegra::Host1x::SyncpointManager syncpoints;
+    const auto channel = std::make_unique<Tegra::Control::ChannelState>(0);
+    channel->memory_manager = &memory_manager;
+    channel->Init(system, 0);
+
+    const Tests::TempDir directory{"lichii-gpu-trace-compute-flags"};
+    const auto path = directory / "state.lxtrace";
+    const auto capture = [&] {
+        {
+            Writer writer{path};
+            REQUIRE(writer.IsOpen());
+            StateAccess::CaptureChannel(writer, *channel);
+            REQUIRE(writer.Finish());
+        }
+        Reader reader{path};
+        while (auto record = reader.Next()) {
+            if (record->type == RecordType::State &&
+                record->As<StateRecord>().kind == static_cast<u32>(StateKind::KeplerCompute)) {
+                return std::move(*record);
+            }
+        }
+        FAIL("no KeplerCompute record");
+        return Record{};
+    };
+    const auto flags_of = [](Record& record) {
+        return record.payload.data() + record.payload.size() - 2 * sizeof(u32);
+    };
+    const auto live_flags = [&] {
+        Record record = capture();
+        u32 flags{};
+        std::memcpy(&flags, flags_of(record), sizeof(flags));
+        return flags;
+    };
+
+    // The last one is the form before the split: one flag for both.
+    const auto [saved, expected] =
+        GENERATE(std::pair<u32, u32>{5, 5}, std::pair<u32, u32>{6, 6}, std::pair<u32, u32>{1, 7});
+    CAPTURE(saved);
+    Record record = capture();
+    std::memcpy(flags_of(record), &saved, sizeof(saved));
+    REQUIRE(live_flags() == 4);
+    REQUIRE(StateAccess::Restore(record, FormatVersion, channel.get(), channel.get(), syncpoints,
+                                 false));
+    CHECK(live_flags() == 4);
+    REQUIRE(StateAccess::Restore(record, FormatVersion, channel.get(), channel.get(), syncpoints));
+    CHECK(live_flags() == expected);
 }
