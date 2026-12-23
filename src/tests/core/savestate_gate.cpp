@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <future>
 #include <string>
 #include <thread>
 #include <vector>
@@ -11,8 +12,10 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "common/scope_exit.h"
+#include "common/settings.h"
 #include "core/core.h"
 #include "core/core_timing.h"
+#include "core/debugger/nx2_report_parts.h"
 #include "core/hle/kernel/k_event.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_scoped_resource_reservation.h"
@@ -311,6 +314,43 @@ TEST_CASE("The gate forgets a guest loop that ended with the kernel", "[core][sa
     system.SaveStates().Stop();
     system.SaveStates().AfterShutdown();
     CHECK(gate.LoopThreads() == 0);
+}
+
+TEST_CASE("A save or a load and a bug report's thread references keep each other out",
+          "[core][savestate]") {
+    ScopedSystemTestContext environment;
+    Settings::values.use_multi_core.SetValue(true);
+    Core::System system;
+    system.Initialize();
+    auto& kernel = system.Kernel();
+    Kernel::KThread bootstrap{kernel};
+    REQUIRE(Kernel::KThread::InitializeDummyThread(system, &bootstrap, nullptr).IsSuccess());
+    kernel.SetCurrentEmuThread(&bootstrap);
+    kernel.Initialize();
+    SCOPE_EXIT {
+        system.SaveStates().Stop();
+        system.CoreTiming().ClearPendingEvents();
+        kernel.Shutdown();
+        kernel.SetCurrentEmuThread(nullptr);
+        kernel.UnregisterKernelObject(&bootstrap);
+    };
+    auto& states = system.SaveStates();
+    states.Start();
+    {
+        const auto report = states.HoldThreads();
+        REQUIRE(report.owns_lock());
+        // As in Lichii, the other side runs on a thread of its own.
+        auto save = std::async(std::launch::async, [&] { (void)states.FileSession(); });
+        CHECK_THROWS_AS(save.get(), Core::SaveState::Refusal);
+    }
+    {
+        const auto session = states.FileSession();
+        auto report = std::async(std::launch::async, [&] {
+            return Core::Nx2Debug::GuestThreadsReport(system, [](std::string) {});
+        });
+        CHECK(report.get() == "A save state is being saved or loaded.\n");
+    }
+    CHECK(states.HoldThreads().owns_lock());
 }
 
 TEST_CASE("Save states stay disabled when the event heap is full", "[core][savestate]") {

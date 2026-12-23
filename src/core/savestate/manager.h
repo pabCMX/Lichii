@@ -7,6 +7,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "common/common_types.h"
 #include "core/savestate/service_gate.h"
@@ -75,7 +76,17 @@ public:
     /// run: Stop, at the shutdown of the game, waits for it. Throws std::runtime_error when no
     /// game runs, and with single-core emulation: a load rebuilds the game's threads for
     /// multicore timing only.
-    [[nodiscard]] std::unique_lock<std::mutex> FileSession();
+    /// Throws a Refusal (Busy) while HoldThreads is held.
+    [[nodiscard]] std::pair<std::unique_lock<std::mutex>, std::unique_lock<std::mutex>>
+    FileSession();
+
+    /// Held by code outside the game that keeps references on the game's threads (a bug report):
+    /// a save would store the references, and a load puts the saved counts back, so the close
+    /// after it would take one that is not there. Not locked while a save or a load runs. Stop
+    /// does not wait for it.
+    [[nodiscard]] std::unique_lock<std::mutex> HoldThreads() {
+        return std::unique_lock{threads, std::try_to_lock};
+    }
 
     /// The pre-fill of the store of the game's slots.
     [[nodiscard]] StorePrefill& Prefill() {
@@ -87,6 +98,8 @@ private:
     ServiceGate gate;
     /// One save state operation at a time.
     std::mutex operation;
+    /// References on the game's threads: a save or a load, or HoldThreads. Taken after operation.
+    std::mutex threads;
     /// Between Start and Stop. Needs operation.
     bool started{};
     std::unique_ptr<StorePrefill> prefill;

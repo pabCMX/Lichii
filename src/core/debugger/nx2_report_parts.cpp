@@ -40,6 +40,7 @@
 #include "core/hle/nvn/hle_running.h"
 #endif
 #include "core/hle/service/kernel_helpers.h"
+#include "core/savestate/manager.h"
 #include "video_core/nx2_refused_shaders.h"
 #include "video_core/renderer_base.h"
 
@@ -579,6 +580,10 @@ json HostMemoryReport() {
 }
 
 std::string GuestThreadsReport(System& system, const std::function<void(std::string)>& early) {
+    const auto threads_held = system.SaveStates().HoldThreads();
+    if (!threads_held) {
+        return "A save state is being saved or loaded.\n";
+    }
     Kernel::KernelCore& kernel = system.Kernel();
     system.RegisterHostThread();
 

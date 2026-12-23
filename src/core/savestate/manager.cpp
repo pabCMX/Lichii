@@ -59,7 +59,7 @@ void Manager::AfterShutdown() {
     gate.Reset();
 }
 
-std::unique_lock<std::mutex> Manager::FileSession() {
+std::pair<std::unique_lock<std::mutex>, std::unique_lock<std::mutex>> Manager::FileSession() {
     std::unique_lock lock{operation};
     if (!started) {
         throw std::runtime_error{"the save state service gate is not available"};
@@ -67,7 +67,11 @@ std::unique_lock<std::mutex> Manager::FileSession() {
     if (!system.IsMulticore()) {
         throw std::runtime_error{"save states need multicore CPU emulation"};
     }
-    return lock;
+    std::unique_lock threads_lock{threads, std::try_to_lock};
+    if (!threads_lock) {
+        throw Refusal{Refusal::Kind::Busy, "a bug report reads the game's threads"};
+    }
+    return {std::move(lock), std::move(threads_lock)};
 }
 
 } // namespace Core::SaveState
