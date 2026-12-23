@@ -2333,28 +2333,37 @@ void Memory::RasterizerMarkRegionCached(Common::ProcessAddress vaddr, u64 size, 
 
 void Memory::ReleaseRasterizerPagesForLoad() {
     const auto& entries = impl->current_page_table->entries;
+    const auto& watch_states = std::as_const(impl->page_watch_states);
     impl->ForgetReadTraps(0, entries.size() * LICHII_PAGESIZE);
     impl->read_trap_generation.fetch_add(1, std::memory_order_release);
     impl->write_area_generation.fetch_add(1, std::memory_order_release);
-    // The old CPU page can still be protected after its device mapping is gone.
+    // The old CPU page can still be protected after its device mapping is gone, and a page that
+    // is not cached any more can have kept its protection.
+    const auto is_protected = [&](size_t page) {
+        return entries[page].Type() == Common::PageType::RasterizerCachedMemory ||
+               (watch_states[page].load(std::memory_order_relaxed) & Impl::WatchHeld) != 0;
+    };
     const size_t block = Common::HostPageSize / sizeof(Common::PageTable::PageEntryData);
     for (size_t page = 0; page < entries.size();) {
         if (page % block == 0 && !entries.IsCommittedPage(page)) {
             page += block;
             continue;
         }
-        if (entries[page].Type() != Common::PageType::RasterizerCachedMemory) {
+        if (!is_protected(page)) {
             ++page;
             continue;
         }
         const size_t first = page++;
-        while (page < entries.size() &&
-               entries[page].Type() == Common::PageType::RasterizerCachedMemory) {
+        while (page < entries.size() && is_protected(page)) {
             ++page;
         }
-        impl->RasterizerMarkRegionCached(first * LICHII_PAGESIZE, (page - first) * LICHII_PAGESIZE,
-                                         false);
+        const u64 address = first * LICHII_PAGESIZE;
+        const u64 size = (page - first) * LICHII_PAGESIZE;
+        impl->ResetPageWatch(address, size);
+        impl->RasterizerMarkRegionCached(address, size, false);
     }
+    // The load stopped the caching of these pages, not a guest write between two GPU uses.
+    impl->ResetPageWatch(0, entries.size() * LICHII_PAGESIZE);
 }
 
 void Memory::RasterizerArmReadTraps(Common::ProcessAddress vaddr, u64 size) {

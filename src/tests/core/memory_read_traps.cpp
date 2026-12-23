@@ -218,6 +218,55 @@ TEST_CASE("Memory protects a cached page again after it was uncached twice", "[c
     }
 }
 
+TEST_CASE("Save state loads do not make cached pages stay protected", "[core][savestate]") {
+    if (Common::HostPageSize != Core::Memory::LICHII_PAGESIZE) {
+        SKIP("Needs host pages of the guest's page size");
+    }
+    ScopedSystemTestContext context;
+    const bool prev_reactive = Settings::values.use_reactive_flushing.GetValue();
+    SCOPE_EXIT { Settings::values.use_reactive_flushing.SetValue(prev_reactive); };
+    Settings::values.use_reactive_flushing.SetValue(true);
+
+    Core::System system;
+    system.Initialize();
+    Kernel::KProcess process{system.Kernel()};
+    SCOPE_EXIT { system.Kernel().UnregisterKernelObject(&process); };
+
+    constexpr u64 base = 0x4000;
+    constexpr u64 page_size = Core::Memory::LICHII_PAGESIZE;
+    SetupProcessMemory(system, process, base, page_size * 2, 0x50000, true);
+    auto& memory = process.GetMemory();
+    auto& table = process.GetPageTable().GetImpl();
+    REQUIRE(table.fastmem_arena != nullptr);
+    const auto readable = [&](u64 page) {
+        return IsHostReadable(table.fastmem_arena + base + page * page_size);
+    };
+
+    // The load drops the GPU's buffers and images first: that uncaches the first page. The
+    // second one is still cached at the release.
+    for (int i = 0; i < 32; ++i) {
+        memory.RasterizerMarkRegionCached(base, page_size * 2, true);
+        REQUIRE_FALSE(readable(0));
+        REQUIRE_FALSE(readable(1));
+        memory.RasterizerMarkRegionCached(base, page_size, false);
+        REQUIRE(readable(0));
+        memory.ReleaseRasterizerPagesForLoad();
+        REQUIRE(readable(0));
+        REQUIRE(readable(1));
+    }
+
+    // A page that stayed protected gets its access back, and the next GPU use tracks it again.
+    for (int i = 0; i < 32; ++i) {
+        memory.RasterizerMarkRegionCached(base + page_size, page_size, true);
+        memory.RasterizerMarkRegionCached(base + page_size, page_size, false);
+    }
+    REQUIRE_FALSE(readable(1));
+    memory.ReleaseRasterizerPagesForLoad();
+    REQUIRE(readable(1));
+    memory.RasterizerMarkRegionCached(base + page_size, page_size, true);
+    REQUIRE_FALSE(readable(1));
+}
+
 TEST_CASE("Memory preserves armed software read traps across uncache and recache", "[core]") {
     ScopedSystemTestContext context;
     const bool prev_reactive = Settings::values.use_reactive_flushing.GetValue();
