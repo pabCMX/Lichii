@@ -254,6 +254,13 @@ bool ReadyAtBoundary(Core::System& system, Clock::time_point deadline) {
     }
     bool ready{};
     RunOnGpuBack([&] {
+        // A state does not hold deferred launches, and after a load they would write the old
+        // results. The stop tries again once the game's next launches settled them.
+        if (std::ranges::any_of(LiveChannels(system.GPU()), [](const auto& channel) {
+                return channel->payload->kepler_compute.HasDeferredLaunches();
+            })) {
+            return;
+        }
         GpuSplit::Get().LendRender([&] {
             auto* rasterizer = system.GPU().Renderer().ReadRasterizer();
             ready = !rasterizer || rasterizer->CanAdvanceState(false);

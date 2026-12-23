@@ -555,6 +555,9 @@ struct BufferCacheTestAccess {
         return engine.launch_constants.front().Capture(engine.launch_description,
                                                        engine.memory_manager);
     }
+    static void DeferLaunch(Tegra::Engines::KeplerCompute& engine, bool deferred) {
+        engine.deferred_launches.resize(deferred ? 1 : 0);
+    }
     static Binding BindPacked(Cache& cache, bool replay) {
         auto& engine = *cache.kepler_compute;
         engine.replay_constants = replay ? &engine.launch_constants.front() : nullptr;
@@ -1246,6 +1249,20 @@ TEST_CASE("Image staging failures return to the save caller on either GPU owner"
         VideoCore::SaveState::RunOnGpuBack([&] { gpu.TickWork(); });
         CHECK(ran);
         CHECK(VideoCore::SaveState::WaitFenceWork(load.system, 1s));
+    });
+}
+
+TEST_CASE("A save state stop waits for deferred compute launches", "[video_core][savestate]") {
+    WithStateChannel([](Tests::LoadGpu& load, Tegra::Control::ChannelState& channel) {
+        const auto ready = [&] {
+            return VideoCore::SaveState::ReadyAtBoundary(
+                load.system, std::chrono::steady_clock::now() + std::chrono::seconds{1});
+        };
+        auto& compute = channel.payload->kepler_compute;
+        Access::DeferLaunch(compute, true);
+        CHECK_FALSE(ready());
+        Access::DeferLaunch(compute, false);
+        CHECK(ready());
     });
 }
 

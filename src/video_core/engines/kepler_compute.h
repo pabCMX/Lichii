@@ -81,13 +81,21 @@ public:
         return upload_state.InFlight();
     }
 
+    /// Launches that ProcessOutputMotionChain holds back have not run yet. A later launch runs or
+    /// replaces them.
+    [[nodiscard]] bool HasDeferredLaunches() const {
+        return !deferred_launches.empty();
+    }
+
     /// A save state load: forgets what was read from the native programs' code (sRGB decode,
-    /// image handles), which the load can change at the same GPU address.
+    /// image handles, the learned launch chain), which the load can change at the same GPU address.
     void DropProgramCaches() {
         native_srgb_cache.clear();
         native_image_handles_cache.clear();
         last_native_handles_program = 0;
         last_native_handles = nullptr;
+        output_motion_recent_count = 0;
+        output_motion_chain_ready = false;
     }
     ~KeplerCompute();
 
