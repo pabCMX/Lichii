@@ -122,7 +122,6 @@ struct PreparedHostState {
 [[nodiscard]] nlohmann::json ReadKernelImageHostMap(const KernelImageFile& file);
 
 struct HostMapRestore {
-    std::vector<Common::SaveState::MapRun> saved;
     Common::SaveState::MapChange change;
     /// The address ranges that the GPU must map again, in order without overlap.
     std::vector<Common::SaveState::MapRun> changed;
@@ -134,8 +133,7 @@ struct HostMapRestore {
 
 /// Apply the map inside the kernel rollback window. Restore the live translations
 /// if the map or the thread rebuild fails before the new stacks are published.
-void CommitHostMap(System& system, std::span<const Common::SaveState::MapRun> own,
-                   HostMapRestore& plan, const std::function<void()>& rebuild);
+void CommitHostMap(System& system, HostMapRestore& plan, const std::function<void()>& rebuild);
 
 /// The host page table of the game after a load from another boot. The kernel's records of
 /// the game's memory map come with the kernel image. The page table entries and the fastmem

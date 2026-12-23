@@ -2146,23 +2146,22 @@ std::optional<HostMapRestore> PlanHostMapRestore(System& system,
             ++index;
         }
     }
-    return HostMapRestore{std::move(*saved), std::move(change), std::move(changed)};
+    return HostMapRestore{std::move(change), std::move(changed)};
 }
 
-void CommitHostMap(System& system, std::span<const Common::SaveState::MapRun> own,
-                   HostMapRestore& plan, const std::function<void()>& rebuild) {
+void CommitHostMap(System& system, HostMapRestore& plan, const std::function<void()>& rebuild) {
     auto& game = *system.Kernel().ApplicationProcess();
     size_t mapped = 0;
     bool map_ready = false;
     try {
-        ApplyHostMap(system, game, plan.change, plan.saved, &mapped);
+        ApplyHostMap(system, game, plan.change, &mapped);
         map_ready = true;
         rebuild();
     } catch (...) {
         plan.change.map.resize(mapped);
         std::swap(plan.change.map, plan.change.unmap);
         try {
-            ApplyHostMap(system, game, plan.change, own);
+            ApplyHostMap(system, game, plan.change);
         } catch (...) {
             map_ready = false;
         }
@@ -2183,7 +2182,7 @@ std::string ApplyLoadedHostMap(System& system, std::span<const Common::SaveState
         return error;
     }
     const auto change = Common::SaveState::DiffMaps(own, *saved);
-    ApplyHostMap(system, *system.Kernel().ApplicationProcess(), change, *saved);
+    ApplyHostMap(system, *system.Kernel().ApplicationProcess(), change);
     return {};
 }
 

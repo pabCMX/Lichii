@@ -612,7 +612,7 @@ json LoadStateFiles(System& system, const std::filesystem::path& folder,
         json threads;
         const auto rebuild = [&](const json& lists) {
             const auto map_start = Clock::now();
-            CommitHostMap(system, own_host_map, *host_map, [&] {
+            CommitHostMap(system, *host_map, [&] {
                 const auto map_time = Clock::now() - map_start;
                 step_start += map_time;
                 steps["host_map"] = std::chrono::duration<double, std::milli>(map_time).count();

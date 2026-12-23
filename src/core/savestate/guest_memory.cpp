@@ -207,7 +207,7 @@ void ForJoinedUnmapRuns(const MapChange& change, Unmap&& unmap) {
 } // Anonymous namespace
 
 void ApplyHostMap(System& system, Kernel::KProcess& process, const MapChange& change,
-                  std::span<const MapRun> result, size_t* mapped) {
+                  size_t* mapped) {
 #ifdef _WIN32
     const Common::HostMemory::MappingRestore restoring{system.DeviceMemory().buffer};
 #endif
@@ -263,36 +263,6 @@ void ApplyHostMap(System& system, Kernel::KProcess& process, const MapChange& ch
                 memory.MarkRegionDebug(Common::ProcessAddress{page}, Memory::LICHII_PAGESIZE, true);
             }
         }
-    }
-    if (change.unmap.empty() && left.empty()) {
-        return;
-    }
-    // On Windows an unmap of a part of a fastmem view maps the rest of the view again with
-    // write access (HostMemory, UnmapOnePlaceholder). A page there that the GPU caches watch
-    // would lose its write trap, so every such page gets its protection again.
-    u64 cached_begin = 0;
-    u64 cached_size = 0;
-    const auto protect = [&] {
-        if (cached_size != 0) {
-            memory.RasterizerMarkRegionCached(Common::ProcessAddress{cached_begin}, cached_size,
-                                              true);
-            cached_size = 0;
-        }
-    };
-    for (const MapRun& run : result) {
-        for (u64 address = run.address; address < run.address + run.size;
-             address += Memory::LICHII_PAGESIZE) {
-            if (table.entries[address >> Memory::LICHII_PAGEBITS].Type() !=
-                Common::PageType::RasterizerCachedMemory) {
-                protect();
-                continue;
-            }
-            if (cached_size == 0) {
-                cached_begin = address;
-            }
-            cached_size += Memory::LICHII_PAGESIZE;
-        }
-        protect();
     }
 }
 

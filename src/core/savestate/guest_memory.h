@@ -59,10 +59,9 @@ inline constexpr u64 HostMapExecute = 4;
 
 /// Changes the host side of the page table: the page table entries and the fastmem maps. The
 /// kernel's records and the page reference counts are not touched. A load calls it with the
-/// change from the present table to the table of the save, and with that table (`result`).
+/// change from the present table to the table of the save.
 void ApplyHostMap(System& system, Kernel::KProcess& process,
-                  const Common::SaveState::MapChange& change,
-                  std::span<const Common::SaveState::MapRun> result, size_t* mapped = nullptr);
+                  const Common::SaveState::MapChange& change, size_t* mapped = nullptr);
 
 /// Restore the software translations needed to release pages after a failed host remap.
 void RestoreHostTranslations(System& system, Kernel::KProcess& process,

@@ -1101,7 +1101,7 @@ TEST_CASE("A load maps the heap to the restored pages", "[core][savestate]") {
         CHECK(b.HostMapJson() == file_map);
         throw std::bad_alloc{};
     };
-    REQUIRE_THROWS_AS(Core::SaveState::CommitHostMap(b.system, own, *plan, fail), std::bad_alloc);
+    REQUIRE_THROWS_AS(Core::SaveState::CommitHostMap(b.system, *plan, fail), std::bad_alloc);
     CHECK(Core::SaveState::HostMap(b.system, *b.process) == own);
     plan = Core::SaveState::PlanHostMapRestore(b.system, own, file_map);
     REQUIRE(plan);
@@ -1112,7 +1112,7 @@ TEST_CASE("A load maps the heap to the restored pages", "[core][savestate]") {
     Core::SaveState::RestoreHostTranslations(b.system, *b.process, plan->changed,
                                              plan->change.unmap);
     CHECK(Core::SaveState::HostMap(b.system, *b.process) == own);
-    Core::SaveState::CommitHostMap(b.system, own, *plan, [] {});
+    Core::SaveState::CommitHostMap(b.system, *plan, [] {});
     CHECK(b.HostMapJson() == file_map);
     for (u64 page = 0; page < HeapSize / Page; ++page) {
         CHECK(read_heap(b, heap, page) == mark(2, page));
