@@ -5864,7 +5864,14 @@ void RasterizerVulkan::FlushAndInvalidateRegion(DAddr addr, u64 size,
 }
 
 bool RasterizerVulkan::WaitFenceWork(std::chrono::milliseconds limit) {
-    RENDER_LEND_RESULT(WaitFenceWork(limit))
+    if (VideoCommon::GpuSplit::LendsToRender()) {
+        bool done{};
+        VideoCommon::GpuSplit::Get().LendRender([&] { done = WaitFenceWork(limit); });
+        if (done) {
+            NoteSyncLent(); // The fence synced every report. Without it the list stays.
+        }
+        return done;
+    }
     using Clock = std::chrono::steady_clock;
     const auto deadline = Clock::now() + limit;
     try {
