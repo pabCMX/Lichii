@@ -3973,16 +3973,30 @@ void TextureCache<P>::DownloadMemory(DAddr cpu_addr, size_t size) {
         LandPendingDownloads(landed);
     }
     boost::container::small_vector<ImageId, 16> images;
-    ForEachImageInRegion(cpu_addr, size, [this, &images](ImageId image_id, ImageBase& image) {
+    boost::container::small_vector<ImageId, 16> flushed;
+    ForEachImageInRegion(cpu_addr, size, [&](ImageId image_id, ImageBase& image) {
         if (!IsDownloadable(image)) {
+            if (image.async_flushed && HasDownloadPath(image) &&
+                False(image.flags & (ImageFlagBits::GpuModified | ImageFlagBits::CpuModified |
+                                     ImageFlagBits::Remapped))) {
+                flushed.push_back(image_id);
+            }
             return;
         }
         image.flags &= ~ImageFlagBits::GpuModified;
+        image.async_flushed = false;
         if (False(image.flags & ImageFlagBits::Sparse)) {
             ForgetReadTraps(image.cpu_addr, image.guest_size_bytes);
         }
         images.push_back(image_id);
     });
+    if (!images.empty()) {
+        // Written again in order with the others, so a save need not write them.
+        for (const ImageId image_id : flushed) {
+            slot_images[image_id].async_flushed = false;
+            images.push_back(image_id);
+        }
+    }
     DownloadImages(images, landed);
 }
 
@@ -4153,6 +4167,9 @@ VideoCore::GuestImageStats TextureCache<P>::FlushGuestImages() {
         stats.kept_bytes += image.guest_size_bytes;
     };
     for (const auto [image_id, image] : slot_images) {
+        if (std::exchange(image->async_flushed, false)) {
+            image->flags |= ImageFlagBits::GpuModified;
+        }
         if (False(image->flags & ImageFlagBits::GpuModified)) {
             continue;
         }
@@ -5354,6 +5371,7 @@ void TextureCache<P>::PopAsyncFlushes() {
                         image.modification_tick == download_info.tick &&
                         image.load_tick < download_info.tick &&
                         False(image.flags & ImageFlagBits::CpuModified)) {
+                        image.async_flushed |= True(image.flags & ImageFlagBits::GpuModified);
                         image.flags &= ~ImageFlagBits::GpuModified;
                     }
                 }
@@ -5420,6 +5438,7 @@ void TextureCache<P>::PopAsyncFlushes() {
                 NoteFlushed(image);
                 if (!download_info.retired_image &&
                     False(image.flags & ImageFlagBits::CpuModified)) {
+                    image.async_flushed |= True(image.flags & ImageFlagBits::GpuModified);
                     image.flags &= ~ImageFlagBits::GpuModified;
                 }
             }

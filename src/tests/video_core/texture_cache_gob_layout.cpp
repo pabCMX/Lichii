@@ -2107,6 +2107,62 @@ TEST_CASE("A save keeps CPU layers and writes the other layers from the GPU",
     CHECK(image.dirty_layers == std::vector<u64>{2});
 }
 
+TEST_CASE("A save writes images that an async flush copied again, the newest last",
+          "[texture_cache][savestate]") {
+    Fixture f;
+    f.runtime.allow_finish = true;
+    f.runtime.immediate_staging = true;
+    f.runtime.separate_downloads = true;
+    auto& cache = *f.cache;
+    auto info = MakeInfo();
+    const auto older = Access::Insert(cache, info, 0x100000, 0x10000);
+    info.size = {4, 4, 1};
+    const auto newer = Access::Insert(cache, info, 0x100000, 0x10000);
+    const auto write = [&](VideoCommon::ImageId id, u8 value) {
+        Access::WriteGpu(cache, id,
+                         std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, value));
+    };
+    write(older, 0x11);
+    write(newer, 0x22);
+    const auto flush = [&] {
+        cache.CommitAsyncFlushes();
+        f.runtime.completed_tick = 1;
+        cache.PopAsyncFlushes();
+    };
+    size_t saved = 2;
+    SECTION("The newer one alone") {
+        Access::QueueDownload(cache, newer);
+        flush();
+    }
+    SECTION("Both in one batch") {
+        Access::QueueDownload(cache, older);
+        Access::QueueDownload(cache, newer);
+        flush();
+    }
+    SECTION("The older one, then a read writes both") {
+        Access::QueueDownload(cache, older);
+        flush();
+        cache.DownloadMemory(0x10000, 4);
+        CHECK(f.bytes[0] == 0x22);
+        saved = 0;
+    }
+    SECTION("Both, then a read with nothing left to copy") {
+        Access::QueueDownload(cache, older);
+        Access::QueueDownload(cache, newer);
+        flush();
+        const auto downloads = f.runtime.downloads;
+        cache.DownloadMemory(0x10000, 4);
+        CHECK(f.runtime.downloads == downloads);
+    }
+
+    CHECK(cache.FlushGuestImages().images == saved);
+    CHECK(f.bytes[0] == 0x22);
+    // Past the four pixels of the newer image's row.
+    CHECK(f.bytes[0x20] == 0x11);
+    // A second save has nothing left to write.
+    CHECK(cache.FlushGuestImages().images == 0);
+}
+
 TEST_CASE("A stop accepts a pending image before and after staging", "[texture_cache][savestate]") {
     Fixture f;
     auto& cache = *f.cache;
