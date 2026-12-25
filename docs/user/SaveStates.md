@@ -37,7 +37,7 @@ Lichii updates older profiles once and keeps your custom shortcuts. If another a
 Use the same Lichii build and game version that you used to save the state. Lichii checks its own build and the game's main executable ID when available. It cannot detect every update, mod or change to external files. If you saved during gameplay, wait until gameplay starts before you load the state.
 
 - Save states require the Vulkan renderer and multicore CPU emulation.
-- Lichii cannot save while the video decoder is active, while the game uses a Joy-Con 2 as a mouse, or while a network socket is active or configured.
+- Lichii cannot save while the video decoder or the hardware audio decoder is active, while the game uses a Joy-Con 2 as a mouse, or while a network socket is active or configured.
 - After a load, some visual effects, such as light flares, can look wrong for a few frames.
 - A load does not restore the sound held in effects such as echo and reverb. Lichii does not restore Opus decoder history. You may hear a brief gap or click in voices or music.
 

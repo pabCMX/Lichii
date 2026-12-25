@@ -24,6 +24,7 @@
 #include "core/hle/service/cmif_serialization.h"
 #include "core/hle/service/kernel_helpers.h"
 #include "core/memory.h"
+#include "core/savestate/host_capture.h"
 
 namespace Service::Audio {
 namespace {
@@ -486,6 +487,12 @@ Result IHardwareAudioCodecManagerSession::Initialize(
              p.tag, layout.instance_count, layout.io_count, layout.instance_stride,
              layout.input_stride, layout.output_stride, transfer_size, process_size);
     R_SUCCEED();
+}
+
+void IHardwareAudioCodecManagerSession::CaptureHostState(Core::SaveState::HostCapture& capture) {
+    // The ring in the game's memory goes on from the manager's leases and decoders, which a save
+    // does not hold.
+    capture.Require("the hardware audio decoder", false);
 }
 
 u16 IHardwareAudioCodecManagerSession::GetTag() const {

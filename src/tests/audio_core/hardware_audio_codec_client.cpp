@@ -25,6 +25,7 @@
 #include "core/hle/service/audio/hardware_audio_codec.h"
 #include "core/hle/service/server_manager.h"
 #include "core/memory.h"
+#include "tests/core/savestate_packed_entries.h"
 #include "tests/core/system_test_context.h"
 
 namespace {
@@ -224,6 +225,11 @@ TEST_CASE("hwacod serves the versioned client session requests", "[hwacod]") {
         REQUIRE(child);
         REQUIRE(child->GetTag() == reply[12]);
         REQUIRE(child->InitializeInstance(0, std::span<const u8>{parameter}).IsSuccess());
+        // A save must refuse while the manager is open.
+        Core::SaveState::Test::PackedEntries entries;
+        Core::SaveState::HostCapture capture{entries};
+        child->CaptureHostState(capture);
+        CHECK_FALSE(entries.ok);
 
         auto no_pid = words;
         no_pid[2] = 0x4;

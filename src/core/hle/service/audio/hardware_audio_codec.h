@@ -45,6 +45,7 @@ public:
     Result InitializeInstance(u32 id, InBuffer<BufferAttr_HipcPointer> bytes);
     Result FinalizeInstance(u32 id);
     Result Execute(InBuffer<BufferAttr_HipcAutoSelect> bytes);
+    void CaptureHostState(Core::SaveState::HostCapture& capture) override;
 
 private:
     void Dispatch(HLERequestContext& ctx);
