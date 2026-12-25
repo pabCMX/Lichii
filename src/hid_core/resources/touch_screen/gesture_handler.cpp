@@ -5,6 +5,7 @@
 
 #include <numbers>
 #include "common/math_util.h"
+#include "core/savestate/host_capture.h"
 #include "hid_core/resources/touch_screen/gesture_handler.h"
 
 namespace Service::HID {
@@ -106,6 +107,13 @@ void GestureHandler::UpdateGestureState(GestureState& next_state, s64 timestamp)
     next_state.points = gesture.points;
     last_gesture = gesture;
     last_gesture_state = next_state;
+}
+
+void GestureHandler::CaptureHostState(Core::SaveState::HostCapture& capture) {
+    capture.PlainObject(last_gesture_state);
+    capture.PlainObject(last_gesture.detection_count);
+    // The fingers of the save are not on the screen now: the next update ends their gesture.
+    capture.OnLoad([this] { force_update = true; });
 }
 
 void GestureHandler::NewGesture(GestureType& type, GestureAttribute& attributes) {

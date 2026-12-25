@@ -75,6 +75,11 @@ public:
 
     void OnTouchUpdate(s64 timestamp);
 
+    /// A save state (GestureHandler::CaptureHostState).
+    void CaptureHostState(Core::SaveState::HostCapture& capture) {
+        gesture_handler.CaptureHostState(capture);
+    }
+
 private:
     Result Finalize();
 

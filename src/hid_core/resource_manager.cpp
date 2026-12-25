@@ -244,6 +244,9 @@ void ResourceManager::CaptureHostState(Core::SaveState::HostCapture& capture) {
         if (six_axis) {
             six_axis->CaptureHostState(capture);
         }
+        if (touch_resource) {
+            touch_resource->CaptureHostState(capture);
+        }
     }
     capture.OnLoad([this] {
         {

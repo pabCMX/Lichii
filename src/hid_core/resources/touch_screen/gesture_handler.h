@@ -6,6 +6,10 @@
 
 #include "hid_core/resources/touch_screen/touch_types.h"
 
+namespace Core::SaveState {
+class HostCapture;
+}
+
 namespace Service::HID {
 
 class GestureHandler {
@@ -17,6 +21,9 @@ public:
 
     bool NeedsUpdate();
     void UpdateGestureState(GestureState& next_state, s64 timestamp);
+
+    /// A save state: the numbers of the last gesture, which the entries in guest memory go on from.
+    void CaptureHostState(Core::SaveState::HostCapture& capture);
 
 private:
     // Initializes new gesture

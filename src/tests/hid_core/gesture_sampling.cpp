@@ -1,9 +1,13 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <array>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
+#include <vector>
 
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -13,9 +17,11 @@
 #include "core/core_timing.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/kernel.h"
+#include "core/savestate/host_capture.h"
 #include "hid_core/hid_core.h"
 #include "hid_core/resources/applet_resource.h"
 #include "hid_core/resources/shared_memory_format.h"
+#include "hid_core/resources/touch_screen/gesture_handler.h"
 #include "hid_core/resources/touch_screen/touch_screen_driver.h"
 #include "hid_core/resources/touch_screen/touch_screen_resource.h"
 #include "tests/core/system_test_context.h"
@@ -149,4 +155,72 @@ TEST_CASE("Every applet gets gestures without a gap", "[hid][touch]") {
     REQUIRE(gestures(game).buffer_count == 1);
     CHECK(gestures(game).ReadCurrentEntry().state.type == GestureType::Tap);
     CHECK(gestures(game).ReadCurrentEntry().state.sampling_number == newest);
+}
+
+// The entries that a load puts back in guest memory end at the save's number.
+TEST_CASE("Gestures go on from the save's sampling number after a load", "[hid][touch][savestate]") {
+    using namespace Service::HID;
+
+    struct Entries final : Core::SaveState::CaptureVisitor {
+        void Raw(void*, size_t) override {}
+        void Value(void* data, size_t size) override {
+            if (loading) {
+                std::memcpy(data, entries.at(next++).data(), size);
+            } else {
+                const auto* bytes = static_cast<const u8*>(data);
+                entries.emplace_back(bytes, bytes + size);
+            }
+        }
+        void Pointers(const Core::SaveState::PointerList&) override {}
+        void Packed(const Core::SaveState::PackedValue& value) override {
+            if (loading) {
+                REQUIRE(value.set(entries.at(next++)));
+            } else {
+                entries.push_back(value.get());
+            }
+        }
+        void Timer(const std::shared_ptr<Core::Timing::EventType>&) override {}
+        void NoFileForm(std::string_view) override {}
+
+        std::vector<std::vector<u8>> entries;
+        size_t next{};
+        bool loading{};
+    } entries;
+    const auto walk = [&entries](GestureHandler& handler) {
+        Core::SaveState::HostCapture capture{entries};
+        handler.CaptureHostState(capture);
+    };
+
+    std::array<TouchState, 1> finger{};
+    finger[0].position = {100, 200};
+    s64 timestamp = 0;
+    const auto update = [&](GestureHandler& handler, u32 fingers) {
+        handler.SetTouchState(finger, fingers, timestamp += 4'000'000);
+        REQUIRE(handler.NeedsUpdate());
+        GestureState state{};
+        handler.UpdateGestureState(state, timestamp);
+        return state;
+    };
+
+    // The save, with a finger on the screen
+    GestureHandler saved;
+    update(saved, 1);
+    for (const auto type : {GestureType::Tap, GestureType::Complete, GestureType::Idle}) {
+        REQUIRE(update(saved, 0).type == type);
+    }
+    const GestureState last = update(saved, 1);
+    REQUIRE(last.type == GestureType::Touch);
+    walk(saved);
+
+    // A later boot with no touch yet
+    GestureHandler loaded;
+    entries.loading = true;
+    walk(loaded);
+    const GestureState next = update(loaded, 0);
+    CHECK(next.sampling_number == last.sampling_number + 1);
+    CHECK(next.point_count == 0);
+    CHECK(next.type != GestureType::Touch);
+    const GestureState touch = update(loaded, 1);
+    CHECK(touch.sampling_number == last.sampling_number + 2);
+    CHECK(touch.detection_count == last.detection_count + 1);
 }
