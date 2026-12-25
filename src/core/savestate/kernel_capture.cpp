@@ -87,6 +87,7 @@ void GlobalSchedulerContext::CaptureHostState(Core::SaveState::HostCapture& capt
     capture.Object(m_priority_queue);
     capture.Copy(m_woken_dummy_threads);
     capture.Copy(m_thread_list);
+    capture.PlainObject(m_has_starved_workers);
 }
 
 void KScheduler::CaptureHostState(Core::SaveState::HostCapture& capture) {

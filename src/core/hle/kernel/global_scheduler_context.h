@@ -56,6 +56,9 @@ public:
     void PreemptThreads(KernelCore& kernel) noexcept;
     /// Lets the preemption interrupt move creator behind worker while worker starves (#3207).
     void AddStarvedWorker(KThread* creator, KThread* worker) noexcept;
+    bool HasStarvedWorkers() const noexcept {
+        return m_has_starved_workers;
+    }
     bool IsLocked() const noexcept;
     void UnregisterDummyThreadForWakeup(KThread* thread) noexcept;
     void RegisterDummyThreadForWakeup(KThread* thread) noexcept;

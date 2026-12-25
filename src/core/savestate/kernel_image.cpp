@@ -1606,6 +1606,19 @@ nlohmann::json LoadKernelImageAtStop(System& system, const KernelImageFile& imag
             return {{"error", fmt::format("the memory image cannot be used: {}", image_error)}};
         }
         image_ranges = *ranges;
+        // On Windows the pages that this machine has not used yet are only reserved. The restore
+        // writes them, so they are committed here, where the load can still refuse.
+        auto& buffer = system.DeviceMemory().buffer;
+        size_t uncommitted = 0;
+        for (const Common::SaveState::MemoryRange& range : image_ranges) {
+            uncommitted += buffer.UncommittedBytes(range.offset, range.size);
+        }
+        if (!buffer.HasCommitRoom(uncommitted) ||
+            !std::ranges::all_of(image_ranges, [&buffer](const auto& range) {
+                return buffer.CommitBacking(range.offset, range.size);
+            })) {
+            return {{"error", "there is not enough memory for the state"}};
+        }
     }
 
     // Check each entry's type, size, name and packed data before changing guest memory
@@ -1681,7 +1694,8 @@ nlohmann::json LoadKernelImageAtStop(System& system, const KernelImageFile& imag
         // so the kernel clears a page before it hands it out again.
         auto& buffer = system.DeviceMemory().buffer;
         for (const Common::SaveState::MemoryRange& range : image_ranges) {
-            buffer.MarkUsed(range.offset, range.size);
+            // The check committed these pages, so this only sets the mark.
+            static_cast<void>(buffer.MarkUsed(range.offset, range.size));
         }
         buffer.ForgetContents();
     }

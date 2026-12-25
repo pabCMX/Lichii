@@ -57,6 +57,7 @@
 #include "core/savestate/pointer_table.h"
 #include "core/savestate/service_gate.h"
 #include "core/savestate/thread_rebuild.h"
+#include "tests/common/host_memory_test_access.h"
 #include "tests/common/temp_file.h"
 #include "tests/core/savestate_census.h"
 #include "tests/core/system_test_context.h"
@@ -320,6 +321,10 @@ TEST_CASE("Save state kernel image of one machine loads in another", "[core][sav
     REQUIRE(extra != nullptr);
     REQUIRE(Kernel::KThread::InitializeDummyThread(a.system, extra, a.process).IsSuccess());
     Kernel::KThread::Register(a.system.Kernel(), extra);
+    {
+        Kernel::KScopedSchedulerLock lock{a.system.Kernel()};
+        a.system.Kernel().GlobalSchedulerContext().AddStarvedWorker(extra, extra);
+    }
 
     // A page of the game's own memory, far from the slab heaps, with a mark of machine a.
     const TestTempFolder image_folder{"lichii-test-kernel-memory"};
@@ -336,7 +341,7 @@ TEST_CASE("Save state kernel image of one machine loads in another", "[core][sav
         --far_granule;
     }
     const u64 far_at = far_granule * buffer_a.GranuleSize;
-    buffer_a.MarkUsed(far_at, buffer_a.GranuleSize);
+    REQUIRE(buffer_a.MarkUsed(far_at, buffer_a.GranuleSize));
     std::memcpy(reinterpret_cast<void*>(a.GuestBase() + far_at), &mark, sizeof(mark));
     {
         Common::SaveState::MemoryImageStats stats;
@@ -394,6 +399,16 @@ TEST_CASE("Save state kernel image of one machine loads in another", "[core][sav
     REQUIRE(preemption_b.size() == 1);
     REQUIRE(preemption_a[0].time_ns != preemption_b[0].time_ns);
     const s64 stop_time_b = b.system.CoreTiming().GetGlobalTimeNs().count();
+    // A host with no room for the guest memory of the file: the load refuses and changes nothing.
+    Common::HostMemoryTestAccess::FailCommits(buffer_b, true);
+    const nlohmann::json refused =
+        Core::SaveState::LoadKernelImageAtStop(b.system, path, stop_time_b, image_path);
+    Common::HostMemoryTestAccess::FailCommits(buffer_b, false);
+    CHECK_FALSE(refused.value("error", std::string{}).empty());
+    CHECK_FALSE(buffer_b.IsGranuleUsed(far_granule));
+    std::memcpy(&mark_b, reinterpret_cast<const void*>(base_b + mark_at), sizeof(mark_b));
+    CHECK(mark_b != mark);
+    REQUIRE_FALSE(b.system.Kernel().GlobalSchedulerContext().HasStarvedWorkers());
     const nlohmann::json loaded =
         Core::SaveState::LoadKernelImageAtStop(b.system, path, stop_time_b, image_path);
     INFO(loaded.dump());
@@ -412,6 +427,8 @@ TEST_CASE("Save state kernel image of one machine loads in another", "[core][sav
     std::memcpy(&mark_b, reinterpret_cast<const void*>(base_b + mark_at), sizeof(mark_b));
     CHECK(mark_b == mark);
     CHECK(loaded["guest_memory"]["blocks"].get<u64>() > 0);
+    // The scheduler goes on with its slices for the worker thread that machine a found starved.
+    CHECK(b.system.Kernel().GlobalSchedulerContext().HasStarvedWorkers());
     // The part that only machine a's kernel had handed out is in machine b's record now: a
     // save of machine b takes it, and machine b's kernel clears it before it hands it out.
     std::memcpy(&mark_b, reinterpret_cast<const void*>(base_b + far_at), sizeof(mark_b));
@@ -1013,7 +1030,7 @@ TEST_CASE("A load maps the heap to the restored pages", "[core][savestate]") {
         --far_granule;
     }
     const u64 far_at = far_granule * buffer_a.GranuleSize;
-    buffer_a.MarkUsed(far_at, buffer_a.GranuleSize);
+    REQUIRE(buffer_a.MarkUsed(far_at, buffer_a.GranuleSize));
     for (u64 page = 0; page < HeapSize / Page; ++page) {
         const u64 value = mark(2, page);
         std::memcpy(reinterpret_cast<void*>(a.GuestBase() + far_at + page * Page), &value,
