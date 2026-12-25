@@ -35,7 +35,7 @@ public:
     Kernel::KEvent* CreateEvent(std::string&& name);
 
     void CloseEvent(Kernel::KEvent* event);
-    /// A load replaced the slab and its reference counts. Only the host names remain.
+    /// Drops the host names of an event that is gone: destroyed, or replaced by a load.
     static void ForgetEvent(const Kernel::KEvent* event, const Kernel::KReadableEvent* readable);
 
     /// Name an event was created with (debugger handle listing); empty when unknown.

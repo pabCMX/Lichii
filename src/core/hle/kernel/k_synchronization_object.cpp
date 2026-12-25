@@ -68,10 +68,6 @@ public:
         return {m_objects, static_cast<size_t>(m_count)};
     }
 
-    std::span<KSynchronizationObject* const> Objects() const {
-        return {m_objects, static_cast<size_t>(m_count)};
-    }
-
 private:
     KSynchronizationObject** m_objects;
     KSynchronizationObject::ThreadListNode* m_nodes;
@@ -82,7 +78,7 @@ private:
 
 std::span<KSynchronizationObject* const> KSynchronizationObject::ObjectsOfWait(
     const KThreadQueue* queue) {
-    return static_cast<const ThreadQueueImplForKSynchronizationObjectWait*>(queue)->Objects();
+    return queue->GetObjectsForDebugging();
 }
 
 KSynchronizationObject::RebuiltWait KSynchronizationObject::MakeWait(

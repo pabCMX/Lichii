@@ -41,7 +41,7 @@ void KEvent::Initialize(KernelCore& kernel, KProcess* owner) {
 void KEvent::Finalize(KernelCore& kernel) {
     m_signal_callback = nullptr;
     // The slot can become another event: the name of this one must not stay with it.
-    Service::KernelHelpers::ClearDebugEventName(std::addressof(m_readable_event));
+    Service::KernelHelpers::ServiceContext::ForgetEvent(this, std::addressof(m_readable_event));
     KAutoObjectWithSlabHeapAndContainer<KEvent, KAutoObjectWithList>::Finalize(kernel);
 }
 
