@@ -18,10 +18,12 @@
 #include "common/nx2_sampler.h"
 #include "common/polyfill_thread.h"
 #include "common/thread.h"
+#include "core/core.h"
 #include "core/debugger/nx2_report_parts.h"
 #include "core/debugger/nx2_session_use.h"
 #include "core/debugger/nx2_stall_watch.h"
 #include "core/debugger/nx2_timed_part.h"
+#include "core/savestate/manager.h"
 
 namespace Core::Nx2Debug {
 namespace {
@@ -188,6 +190,7 @@ void StallWatch::Run(std::stop_token stop) {
                                        .last_present_ns = last_present_ns,
                                        .shows_frames = CurrentPhase() == Phase::Running &&
                                                        !PictureHeld() &&
+                                                       !system.SaveStates().Gate().IsClosed() &&
                                                        last_present_ns > CurrentLoadStage().ns};
             if (detector.Update(reading) && !look) {
                 if (auto use = SessionUse::Begin(); use && CurrentPhase() == Phase::Running) {

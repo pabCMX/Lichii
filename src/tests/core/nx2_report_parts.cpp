@@ -39,6 +39,7 @@
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/service/kernel_helpers.h"
 #include "core/memory.h"
+#include "core/savestate/manager.h"
 #include "tests/audio_core/sysmix_test_context.h"
 #include "tests/common/temp_dir.h"
 #include "tests/core/system_test_context.h"
@@ -694,6 +695,41 @@ TEST_CASE("A bug bundle records the graphics path without log messages",
     CHECK(forced.at("vtx_hle_requested") == true);
     CHECK_FALSE(forced.contains("vtx_hle_fallback"));
 #endif
+}
+
+TEST_CASE("The freeze of a save state is no stall", "[core][nx2_report][savestate]") {
+    SysmixTests::Context context;
+    auto& gate = context.system.SaveStates().Gate();
+    REQUIRE(gate.Start());
+    std::vector<std::string> missing;
+    REQUIRE(gate.Close(std::chrono::seconds{1}, missing));
+    SCOPE_EXIT {
+        gate.Stop();
+        Activity::SetPhase(Activity::Phase::None);
+    };
+    Activity::BeginSession("A test starts");
+    Activity::SetPhase(Activity::Phase::Running);
+    std::this_thread::sleep_for(1ms);
+    const Core::Nx2Debug::StallWatch watch{context.system};
+    // The watch drops the stalls of the session before.
+    for (int i = 0; i < 500 && !Core::Nx2Debug::StallsReport(Activity::NowNs()).empty(); ++i) {
+        std::this_thread::sleep_for(10ms);
+    }
+    REQUIRE(Core::Nx2Debug::StallsReport(Activity::NowNs()).empty());
+    Activity::NoteGuestPresent(Activity::NowNs());
+    const auto reported_within = [](std::chrono::milliseconds time) {
+        const auto until = std::chrono::steady_clock::now() + time;
+        while (std::chrono::steady_clock::now() < until) {
+            if (!Core::Nx2Debug::StallsReport(Activity::NowNs()).empty()) {
+                return true;
+            }
+            std::this_thread::sleep_for(50ms);
+        }
+        return false;
+    };
+    CHECK_FALSE(reported_within(2500ms));
+    gate.Open();
+    CHECK(reported_within(15s));
 }
 
 TEST_CASE("A bug report works with no game running", "[core][nx2_report]") {
