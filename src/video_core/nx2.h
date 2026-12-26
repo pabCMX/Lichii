@@ -12,6 +12,7 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -297,6 +298,27 @@ public:
     void Clear() {
         std::scoped_lock lock{mutex};
         count.store(0, std::memory_order_release);
+    }
+
+    /// The words as a GPU state keeps them (GpuTrace::StateAccess): address and whether the GPU
+    /// wrote them.
+    [[nodiscard]] std::vector<std::pair<u64, bool>> Save() const {
+        std::vector<std::pair<u64, bool>> saved(count.load(std::memory_order_acquire));
+        for (size_t i = 0; i < saved.size(); ++i) {
+            saved[i] = {words[i].address.load(std::memory_order_relaxed),
+                        words[i].gpu_written.load(std::memory_order_acquire)};
+        }
+        return saved;
+    }
+    /// Replaces the words by at most MaxWords saved ones.
+    void Load(std::span<const std::pair<u64, bool>> saved) {
+        std::scoped_lock lock{mutex};
+        count.store(0, std::memory_order_release);
+        for (size_t i = 0; i < saved.size(); ++i) {
+            words[i].address.store(saved[i].first, std::memory_order_relaxed);
+            words[i].gpu_written.store(saved[i].second, std::memory_order_relaxed);
+        }
+        count.store(saved.size(), std::memory_order_release);
     }
 
     static constexpr size_t MaxWords = 64;

@@ -368,6 +368,9 @@ public:
     /// submitted the lists behind it before it wrote them. Copies those copied before the release
     /// again. A list copied after it keeps its copy: its memory may hold a later frame by now.
     void OnGatePassed(const Engines::Puller::PendingAcquire& acquire);
+    /// The gate words and the place of the next one, for a GPU state. GPU thread only.
+    [[nodiscard]] std::array<GPUVAddr, MaxGateWords + 1> SaveGates() const;
+    void RestoreGates(const std::array<GPUVAddr, MaxGateWords + 1>& saved);
     /// Copies the list's deferred entries (CommandList::deferred_entries) from memory.
     void RefreshDeferredEntries(CommandList& list);
 

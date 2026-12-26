@@ -234,6 +234,9 @@ void StateAccess::CaptureChannel(Writer& writer, ChannelState& channel, bool wai
             }
         }
         Emit(writer, StateKind::Pusher, id, bytes);
+        Bytes gates;
+        gates.Put(pusher.SaveGates());
+        Emit(writer, StateKind::Gates, id, gates);
     }
     {
         auto& maxwell = payload.maxwell_3d;
@@ -341,6 +344,14 @@ void StateAccess::CaptureGlobals(Writer& writer, ChannelState* any_channel,
         }
         Emit(writer, StateKind::DirectReleaseWords, -1, bytes);
     }
+    {
+        Bytes bytes;
+        for (const auto& [address, gpu_written] : Tegra::Nx2AcquiredWords::Get().Save()) {
+            bytes.Put(address);
+            bytes.Put(static_cast<u64>(gpu_written ? 1 : 0));
+        }
+        Emit(writer, StateKind::AcquiredWords, -1, bytes);
+    }
 }
 
 bool StateAccess::UploadsFit(const ChannelState& channel) {
@@ -380,7 +391,8 @@ bool StateAccess::Restore(const Record& record, u32 version, ChannelState* chann
     Cursor cursor{std::span<const u8>{record.payload}.subspan(sizeof(StateRecord))};
     const auto kind = static_cast<StateKind>(header.kind);
     const bool per_channel = (kind >= StateKind::Pusher && kind <= StateKind::KeplerMemory) ||
-                             kind == StateKind::Macros || kind == StateKind::Uploads;
+                             kind == StateKind::Macros || kind == StateKind::Uploads ||
+                             kind == StateKind::Gates;
     if (per_channel && (channel == nullptr || !channel->payload)) {
         LOG_ERROR(HW_GPU, "GPU trace: state for unknown channel {}", header.channel);
         return false;
@@ -689,6 +701,32 @@ bool StateAccess::Restore(const Record& record, u32 version, ChannelState* chann
         }
         if (apply) {
             Tegra::Nx2DirectReleaseWords::Get().Load(words);
+        }
+        return true;
+    }
+    case StateKind::Gates: {
+        std::array<GPUVAddr, Tegra::MaxGateWords + 1> gates{};
+        if (!cursor.Get(gates) || !cursor.Done() || gates.back() >= Tegra::MaxGateWords) {
+            return false;
+        }
+        if (apply) {
+            channel->payload->dma_pusher.RestoreGates(gates);
+        }
+        return true;
+    }
+    case StateKind::AcquiredWords: {
+        std::vector<std::pair<u64, bool>> words;
+        while (!cursor.Done()) {
+            u64 address{};
+            u64 gpu_written{};
+            if (!cursor.Get(address) || !cursor.Get(gpu_written) || gpu_written > 1 ||
+                words.size() == Tegra::Nx2AcquiredWords::MaxWords) {
+                return false;
+            }
+            words.emplace_back(address, gpu_written != 0);
+        }
+        if (apply) {
+            Tegra::Nx2AcquiredWords::Get().Load(words);
         }
         return true;
     }

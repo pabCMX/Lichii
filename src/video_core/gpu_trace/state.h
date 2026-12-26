@@ -59,6 +59,12 @@ enum class StateKind : u32 {
     SamplesCounter = 14,
     /// Per channel. Inline uploads can cross command list boundaries.
     Uploads = 15,
+    /// Per channel: the semaphore words whose acquires check the copies of its command lists
+    /// (DmaPusher::SaveGates).
+    Gates = 16,
+    /// Switch 2: the words that channels acquire, and which of them the GPU wrote
+    /// (Nx2AcquiredWords). After SemaphoreRegions, whose restore clears them.
+    AcquiredWords = 17,
 };
 
 /// Reads and writes the GPU state a replay needs that isn't in memory. Every engine it reads

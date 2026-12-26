@@ -1751,6 +1751,23 @@ void DmaPusher::LearnGate(GPUVAddr address) {
     word.address.store(address, std::memory_order_release);
 }
 
+std::array<GPUVAddr, MaxGateWords + 1> DmaPusher::SaveGates() const {
+    std::array<GPUVAddr, MaxGateWords + 1> saved{};
+    for (size_t i = 0; i < gate_words.size(); ++i) {
+        saved[i] = gate_words[i].address.load(std::memory_order_relaxed);
+    }
+    saved.back() = next_gate_word % gate_words.size();
+    return saved;
+}
+
+void DmaPusher::RestoreGates(const std::array<GPUVAddr, MaxGateWords + 1>& saved) {
+    for (size_t i = 0; i < gate_words.size(); ++i) {
+        gate_words[i].passed.reset();
+        gate_words[i].address.store(saved[i], std::memory_order_release);
+    }
+    next_gate_word = static_cast<size_t>(saved.back());
+}
+
 void DmaPusher::SampleGates(CommandList& list) const {
     list.gate_values.clear();
     list.gate_passes = gate_passes.load(std::memory_order_acquire);

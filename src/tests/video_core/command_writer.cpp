@@ -366,6 +366,15 @@ TEST_CASE("GPFIFO runs lists the game writes after it submits them",
     };
     SECTION("released before the GPU thread reaches the acquire") {
         acquire_once();
+        SECTION("in the boot that learned the semaphore") {}
+        SECTION("after a save state load in another boot") {
+            const auto gates = pusher.SaveGates();
+            const auto acquired = Tegra::Nx2AcquiredWords::Get().Save();
+            pusher.RestoreGates({});
+            Tegra::Nx2AcquiredWords::Get().Clear();
+            pusher.RestoreGates(gates);
+            Tegra::Nx2AcquiredWords::Get().Load(acquired);
+        }
         auto gate_list = submit(gate, 5);
         auto command_list = submit(commands, 2);
         write_words(commands, std::array{header(0x4c8, 1), u32{7}});

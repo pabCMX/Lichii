@@ -334,6 +334,12 @@ TEST_CASE("A format 1 trace's pusher and QMD state records restore",
     Tegra::Nx2ClearSemaphoreRegions();
     Tegra::Nx2AddSemaphoreRegion(region);
     direct_words.Note(direct_word);
+    constexpr u64 cpu_released = 0x5000;
+    constexpr u64 gpu_released = 0x6000;
+    auto& acquired_words = Tegra::Nx2AcquiredWords::Get();
+    REQUIRE(acquired_words.Add(cpu_released));
+    REQUIRE(acquired_words.Add(gpu_released));
+    acquired_words.OnGpuWrite(gpu_released, sizeof(u32));
     {
         Writer writer{path};
         REQUIRE(writer.IsOpen());
@@ -357,7 +363,8 @@ TEST_CASE("A format 1 trace's pusher and QMD state records restore",
             // In the order of the file: the restore of the regions clears the words, so their
             // record comes after.
             if (kind == static_cast<u32>(StateKind::SemaphoreRegions) ||
-                kind == static_cast<u32>(StateKind::DirectReleaseWords)) {
+                kind == static_cast<u32>(StateKind::DirectReleaseWords) ||
+                kind == static_cast<u32>(StateKind::AcquiredWords)) {
                 REQUIRE(StateAccess::Restore(*record, FormatVersion, nullptr, channel.get(),
                                              syncpoints));
             }
@@ -365,6 +372,9 @@ TEST_CASE("A format 1 trace's pusher and QMD state records restore",
     }
     CHECK(Tegra::Nx2IsSemaphoreRegion(region));
     CHECK(direct_words.Contains(direct_word));
+    CHECK_FALSE(acquired_words.GpuWritten(cpu_released));
+    CHECK(acquired_words.GpuWritten(gpu_released));
+    CHECK(acquired_words.Save().size() == 2);
     Tegra::Nx2ClearSemaphoreRegions();
     REQUIRE(captured.size() == sizeof(address) + state.size());
     CHECK(std::memcmp(captured.data(), &address, sizeof(address)) == 0);
@@ -423,8 +433,11 @@ TEST_CASE("A save state's pusher record carries a channel's wait, a trace's does
     pusher.puller.RestoreAcquire(pusher, {.address = 0x2000, .value = 3, .operation = 1});
 
     const Tests::TempDir directory{"lichii-gpu-trace-waiting"};
-    // The Pusher record of a capture, with or without the wait.
-    const auto pusher_record = [&](bool with_wait) {
+    std::array<GPUVAddr, Tegra::MaxGateWords + 1> gates{0x2000, 0x3000};
+    gates.back() = 2;
+    pusher.RestoreGates(gates);
+    // The Pusher record of a capture, with or without the wait, or another record.
+    const auto pusher_record = [&](bool with_wait, StateKind kind = StateKind::Pusher) {
         const auto path = directory / (with_wait ? "state.lxtrace" : "trace.lxtrace");
         {
             Writer writer{path};
@@ -435,11 +448,11 @@ TEST_CASE("A save state's pusher record carries a channel's wait, a trace's does
         Reader reader{path};
         while (auto record = reader.Next()) {
             if (record->type == RecordType::State &&
-                record->As<StateRecord>().kind == static_cast<u32>(StateKind::Pusher)) {
+                record->As<StateRecord>().kind == static_cast<u32>(kind)) {
                 return std::move(*record);
             }
         }
-        FAIL("no Pusher record");
+        FAIL("no such record");
         return Record{};
     };
 
@@ -458,6 +471,10 @@ TEST_CASE("A save state's pusher record carries a channel's wait, a trace's does
     // A list with no submit-time copies (EDEN_NX2_PB_SNAPSHOT=0, or a channel before Switch 2
     // mode) reads its words from memory when parsed, and so does the restored one.
     CHECK(restored_pusher.dma_pushbuffer.front().submitted_offsets.empty());
+
+    REQUIRE(StateAccess::Restore(pusher_record(true, StateKind::Gates), FormatVersion,
+                                 restored.get(), restored.get(), syncpoints));
+    CHECK(restored_pusher.SaveGates() == gates);
 
     const auto replayed = make_channel();
     REQUIRE(StateAccess::Restore(pusher_record(false), FormatVersion, replayed.get(),
