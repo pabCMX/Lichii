@@ -207,6 +207,36 @@ u32 InjectedWriteFailure() {
     return write_failures ? write_failures() : 0;
 }
 
+/// Takes the zero pages that a pass reads out of the working set while free RAM is low. A pass
+/// reads every page of guest memory, and on Windows the read brings each page into the working set
+/// of the process: several GiB, most of it zero pages. Without free RAM each page that comes in
+/// waits until Windows has taken another one away. Pages with data stay: one that was changed
+/// would go to the modified list, which is not free RAM. Only Windows does this.
+class ZeroPageRelease {
+public:
+    /// Before the block of step `step`: every 16th step looks at the free RAM.
+    void Step([[maybe_unused]] size_t step) {
+#ifdef _WIN32
+        // A GPU driver that gets no memory can hang the game, so this starts above 1 GiB.
+        constexpr u64 LowBelow = u64{1280} << 20;
+        if (step % 16 == 0) {
+            low.store(GetAvailablePhysicalMemory().value_or(LowBelow) < LowBelow,
+                      std::memory_order_relaxed);
+        }
+#endif
+    }
+
+    /// After the read of the block at `block`. Bit k of `zero_pages`: its page k is zero.
+    void Release(const u8* block, u64 zero_pages) const {
+        if (low.load(std::memory_order_relaxed)) {
+            LeaveWorkingSet(block, zero_pages);
+        }
+    }
+
+private:
+    std::atomic<bool> low{};
+};
+
 double Ms(Clock::duration time) {
     return std::chrono::duration<double, std::milli>(time).count();
 }
@@ -2291,6 +2321,7 @@ bool WriteMemoryImage(const std::filesystem::path& store_root, const u8* base,
     std::vector<Worker> work((std::max<size_t>)(workers, 1));
     const SpreadOrder order{pieces.size()};
     stats.available_start_bytes = GetAvailablePhysicalMemory().value_or(0);
+    ZeroPageRelease release;
     const auto pass_start = Clock::now();
     if (progress) {
         progress->Pieces(pieces.size());
@@ -2309,6 +2340,8 @@ bool WriteMemoryImage(const std::filesystem::path& store_root, const u8* base,
             const u64 page_total = piece.size / PageSize;
             u32 frame = NoFrame;
             u8 fresh_in_block = 0;
+            u64 zero_pages = 0;
+            release.Step(step);
             // The bytes of the block: the snapshot's copy when it has one.
             const u8* block = base + piece.offset;
             if (const u8* const copy = snapshot != nullptr ? snapshot->Find(piece.offset) : nullptr) {
@@ -2324,6 +2357,7 @@ bool WriteMemoryImage(const std::filesystem::path& store_root, const u8* base,
                 worker.times.zero += checked - begun;
                 if (zero) {
                     ++worker.zero;
+                    zero_pages |= u64{1} << k;
                 } else {
                     const PageHash hash = HashPage(page);
                     const auto found = store.index.FindOrInsert(hash, [&] {
@@ -2347,6 +2381,10 @@ bool WriteMemoryImage(const std::filesystem::path& store_root, const u8* base,
                     }
                     worker.times.hash += Clock::now() - checked;
                 }
+            }
+            // A block that came from the snapshot's copy was not read in guest memory.
+            if (block == base + piece.offset) {
+                release.Release(block, zero_pages);
             }
             if (fresh_in_block == 0) {
                 return;
@@ -2594,6 +2632,7 @@ bool MemoryStoreLock::Restore(u8* base, u64 memory_size, MemoryImageStats& stats
     std::atomic<bool> unread{false};
     const SpreadOrder order{pieces.size()};
     stats.available_start_bytes = GetAvailablePhysicalMemory().value_or(0);
+    ZeroPageRelease release;
     const auto mark_damaged = [&](Worker& worker, size_t block, u32 frame) {
         worker.failed_frame = frame;
         size_t lowest = damaged.load();
@@ -2663,6 +2702,9 @@ bool MemoryStoreLock::Restore(u8* base, u64 memory_size, MemoryImageStats& stats
         Worker& worker = workers[worker_index];
         // Bit k: page k of the block was written.
         u64 written = 0;
+        // Bit k: page k of the block was zero before the pass and stays zero.
+        u64 zero_pages = 0;
+        release.Step(step);
         // The stored pages that differ: their place in the table's columns and in the block.
         std::array<std::pair<u32, u8>, BlockPages> fetch{};
         size_t fetch_count = 0;
@@ -2675,7 +2717,9 @@ bool MemoryStoreLock::Restore(u8* base, u64 memory_size, MemoryImageStats& stats
             if (table->kinds[number] == ZeroPage) {
                 const bool zero = IsZero(memory, PageSize);
                 worker.times.zero += Clock::now() - begun;
-                if (!zero) {
+                if (zero) {
+                    zero_pages |= bit;
+                } else {
                     std::memset(memory, 0, PageSize);
                     ++worker.zeroed;
                     written |= bit;
@@ -2689,6 +2733,7 @@ bool MemoryStoreLock::Restore(u8* base, u64 memory_size, MemoryImageStats& stats
                 fetch[fetch_count++] = {at, static_cast<u8>(k)};
             }
         }
+        release.Release(base + piece.offset, zero_pages);
         // The pages that differ, frame by frame: each frame is read and unpacked once.
         std::sort(fetch.begin(), fetch.begin() + fetch_count, [&](const auto& a, const auto& b) {
             return table->frames[a.first] < table->frames[b.first];
