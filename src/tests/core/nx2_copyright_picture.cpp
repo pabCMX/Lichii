@@ -16,6 +16,7 @@
 #include "core/hle/service/server_manager.h"
 #include "core/hle/service/service.h"
 #include "tests/audio_core/sysmix_test_context.h"
+#include "tests/core/savestate_packed_entries.h"
 #include "video_core/textures/decoders.h"
 
 namespace {
@@ -190,5 +191,15 @@ TEST_CASE("The copyright picture's display is not shown as a game frame", "[core
     SECTION("A new layer of the game at the same address") {
         client.Call(vi2, AttachLayer, {CopyrightLayer, 0, 0x61666564, 0x00746c75});
         CHECK(present(CopyrightLayer) == 1);
+    }
+    SECTION("A save state holds the layers") {
+        Core::SaveState::Test::PackedEntries saved;
+        Core::SaveState::HostCapture capture{saved};
+        vi2.CaptureHostState(capture);
+        client.Call(vi2, AttachLayer, {CopyrightLayer, 0, 0x61666564, 0x00746c75});
+        saved.loading = true;
+        vi2.CaptureHostState(capture);
+        CHECK(saved.ok);
+        CHECK(present(CopyrightLayer) == 0);
     }
 }

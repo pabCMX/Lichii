@@ -2852,6 +2852,9 @@ public:
         capture.Object(m_previous_fence_value);
         capture.Object(m_frame_wait_event);
         capture.Object(m_frame_wait_event_attempted);
+        // The layers whose picture goes to the copyright display and not to the screen.
+        capture.State([this] { return m_copyright_layers; },
+                      [this](const std::set<u64>& layers) { m_copyright_layers = layers; });
         capture.State([this] { return m_releases->Saved().queue; },
                       [this](const decltype(Nx2PresentReleaseState::queue)& queue) {
                           m_releases->Load({queue});
