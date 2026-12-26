@@ -123,6 +123,16 @@ inline void Nx2ClearGpuWrittenPages() {
     g_nx2_gpu_written_generation.fetch_add(1, std::memory_order_release);
 }
 
+/// A save state load puts the marks of its save back. Only with nothing GPU-written left in the
+/// buffer cache and no GPU work queued: `word(i)` gives each word of the bitmap.
+template <typename Func>
+inline void Nx2LoadGpuWrittenPages(Func&& word) {
+    for (size_t i = 0; i < g_nx2_gpu_written_pages.size(); ++i) {
+        g_nx2_gpu_written_pages[i].store(word(i), std::memory_order_relaxed);
+    }
+    g_nx2_gpu_written_generation.fetch_add(1, std::memory_order_release);
+}
+
 [[nodiscard]] inline bool Nx2IsGpuWritten(u64 device_address) {
     const u64 page = device_address >> Nx2WrittenPageBits;
     if (page >= g_nx2_gpu_written_pages.size() * 64) {

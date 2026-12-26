@@ -65,6 +65,9 @@ enum class StateKind : u32 {
     /// Switch 2: the words that channels acquire, and which of them the GPU wrote
     /// (Nx2AcquiredWords). After SemaphoreRegions, whose restore clears them.
     AcquiredWords = 17,
+    /// Switch 2: the device pages that the GPU wrote (g_nx2_gpu_written_pages), as the index and
+    /// the value of each word of the bitmap that is not zero.
+    WrittenPages = 18,
 };
 
 /// Reads and writes the GPU state a replay needs that isn't in memory. Every engine it reads

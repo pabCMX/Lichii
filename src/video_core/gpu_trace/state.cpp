@@ -352,6 +352,16 @@ void StateAccess::CaptureGlobals(Writer& writer, ChannelState* any_channel,
         }
         Emit(writer, StateKind::AcquiredWords, -1, bytes);
     }
+    {
+        Bytes bytes;
+        for (size_t i = 0; i < Tegra::g_nx2_gpu_written_pages.size(); ++i) {
+            if (const u64 word = Tegra::g_nx2_gpu_written_pages[i].load(std::memory_order_relaxed)) {
+                bytes.Put(static_cast<u64>(i));
+                bytes.Put(word);
+            }
+        }
+        Emit(writer, StateKind::WrittenPages, -1, bytes);
+    }
 }
 
 bool StateAccess::UploadsFit(const ChannelState& channel) {
@@ -711,6 +721,25 @@ bool StateAccess::Restore(const Record& record, u32 version, ChannelState* chann
         }
         if (apply) {
             channel->payload->dma_pusher.RestoreGates(gates);
+        }
+        return true;
+    }
+    case StateKind::WrittenPages: {
+        std::vector<std::pair<u64, u64>> words;
+        while (!cursor.Done()) {
+            u64 index{};
+            u64 word{};
+            if (!cursor.Get(index) || !cursor.Get(word) ||
+                index >= Tegra::g_nx2_gpu_written_pages.size() ||
+                (!words.empty() && index <= words.back().first)) {
+                return false;
+            }
+            words.emplace_back(index, word);
+        }
+        if (apply) {
+            Tegra::Nx2LoadGpuWrittenPages([next = words.begin(), &words](u64 index) mutable {
+                return next != words.end() && next->first == index ? (next++)->second : u64{0};
+            });
         }
         return true;
     }

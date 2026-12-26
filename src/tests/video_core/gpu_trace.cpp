@@ -15,6 +15,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include "common/scope_exit.h"
 #include "core/core.h"
 #include "tests/common/temp_dir.h"
 #include "tests/core/system_test_context.h"
@@ -340,6 +341,14 @@ TEST_CASE("A format 1 trace's pusher and QMD state records restore",
     REQUIRE(acquired_words.Add(cpu_released));
     REQUIRE(acquired_words.Add(gpu_released));
     acquired_words.OnGpuWrite(gpu_released, sizeof(u32));
+    // The pages that the GPU wrote before and after the capture.
+    constexpr u64 page_before = 0x123456000;
+    constexpr u64 page_after = 0x5000;
+    Tegra::Nx2ClearGpuWrittenPages();
+    SCOPE_EXIT {
+        Tegra::Nx2ClearGpuWrittenPages();
+    };
+    Tegra::Nx2MarkGpuWritten(page_before, 4);
     {
         Writer writer{path};
         REQUIRE(writer.IsOpen());
@@ -348,6 +357,8 @@ TEST_CASE("A format 1 trace's pusher and QMD state records restore",
     }
     Tegra::Nx2ClearSemaphoreRegions();
     REQUIRE_FALSE(direct_words.Contains(direct_word));
+    Tegra::Nx2ClearGpuWrittenPages();
+    Tegra::Nx2MarkGpuWritten(page_after, 4);
     std::vector<u8> captured;
     {
         Reader reader{path};
@@ -364,7 +375,8 @@ TEST_CASE("A format 1 trace's pusher and QMD state records restore",
             // record comes after.
             if (kind == static_cast<u32>(StateKind::SemaphoreRegions) ||
                 kind == static_cast<u32>(StateKind::DirectReleaseWords) ||
-                kind == static_cast<u32>(StateKind::AcquiredWords)) {
+                kind == static_cast<u32>(StateKind::AcquiredWords) ||
+                kind == static_cast<u32>(StateKind::WrittenPages)) {
                 REQUIRE(StateAccess::Restore(*record, FormatVersion, nullptr, channel.get(),
                                              syncpoints));
             }
@@ -375,6 +387,8 @@ TEST_CASE("A format 1 trace's pusher and QMD state records restore",
     CHECK_FALSE(acquired_words.GpuWritten(cpu_released));
     CHECK(acquired_words.GpuWritten(gpu_released));
     CHECK(acquired_words.Save().size() == 2);
+    CHECK(Tegra::Nx2MayBeGpuWritten(page_before, 4));
+    CHECK_FALSE(Tegra::Nx2MayBeGpuWritten(page_after, 4));
     Tegra::Nx2ClearSemaphoreRegions();
     REQUIRE(captured.size() == sizeof(address) + state.size());
     CHECK(std::memcmp(captured.data(), &address, sizeof(address)) == 0);

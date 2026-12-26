@@ -448,7 +448,7 @@ std::string CheckLoad(Core::System& system, const std::filesystem::path& file,
          !read_state(StateKind::MacroContext)) ||
         !read_state(StateKind::QmdStates) || !read_state(StateKind::Syncpoints) ||
         !read_state(StateKind::SemaphoreRegions) || !read_state(StateKind::DirectReleaseWords) ||
-        !read_state(StateKind::AcquiredWords) ||
+        !read_state(StateKind::AcquiredWords) || !read_state(StateKind::WrittenPages) ||
         !read_state(StateKind::SamplesCounter) || !read_state(StateKind::NativeOrderPages)) {
         return "a global GPU state record is missing or damaged";
     }
