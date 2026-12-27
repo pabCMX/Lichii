@@ -1021,11 +1021,16 @@ TEST_CASE("A load maps the heap to the restored pages", "[core][savestate]") {
     Machine a{true};
     const u64 heap = make_heap(a);
     write_heap(a, heap, 1);
-    // A part of guest memory that the kernel did not hand out, with other data: the file's
-    // host map shows the heap there.
+    Machine b{true};
+    REQUIRE(make_heap(b) == heap);
+    write_heap(b, heap, 3);
+    a.Enter();
+    // A part of guest memory that neither kernel handed out, with other data: the file's
+    // host map shows the heap there. Each kernel places its heap pages at random.
     auto& buffer_a = a.system.DeviceMemory().buffer;
+    auto& buffer_b = b.system.DeviceMemory().buffer;
     size_t far_granule = buffer_a.NumGranules() - 1;
-    while (buffer_a.IsGranuleUsed(far_granule)) {
+    while (buffer_a.IsGranuleUsed(far_granule) || buffer_b.IsGranuleUsed(far_granule)) {
         REQUIRE(far_granule != 0);
         --far_granule;
     }
@@ -1091,14 +1096,14 @@ TEST_CASE("A load maps the heap to the restored pages", "[core][savestate]") {
                     sizeof(value));
         return value;
     };
-    Machine b{true};
-    REQUIRE(make_heap(b) == heap);
-    write_heap(b, heap, 3);
+    b.Enter();
     const auto own = Core::SaveState::HostMap(b.system, *b.process);
     const auto first = std::ranges::find(own, heap, &Common::SaveState::MapRun::address);
     REQUIRE(first != own.end());
     for (const auto& run : own) {
         if (run.address - heap < HeapSize) {
+            INFO(fmt::format("heap run at {:#x}, size {:#x}, far part at {:#x}", run.target,
+                             run.size, far_at));
             REQUIRE((run.target + run.size <= far_at || run.target >= far_at + HeapSize));
         }
     }
