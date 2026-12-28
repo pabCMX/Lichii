@@ -280,8 +280,8 @@ void LogStop(const char* op, const char* path, const std::string& name, const St
 /// its stop, where the GPU thread cannot start the render thread.
 void RequireNoRenderThread();
 
-/// Throws std::runtime_error with the reason when the renderer has no save states (Null). The
-/// save and the load call it after the stop.
+/// Throws std::runtime_error with the reason when the renderer has no save states (Null, or
+/// Vulkan with the VTX-HLE graphics path). The save and the load call it after the stop.
 void RequireSaveStateRenderer(System& system);
 
 /// Throws a Refusal (Moment) with the reason while a service holds state that no save state

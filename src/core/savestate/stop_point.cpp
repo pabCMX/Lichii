@@ -15,6 +15,7 @@
 
 #include "core/core.h"
 #include "core/core_timing.h"
+#include "core/debugger/nx2_report_parts.h"
 #include "core/hardware_properties.h"
 #include "core/hle/kernel/k_client_session.h"
 #include "core/hle/kernel/k_handle_table.h"
@@ -952,6 +953,10 @@ void RequireNoRenderThread() {
 void RequireSaveStateRenderer(System& system) {
     if (!VideoCore::SaveState::RendererHasSaveStates(system)) {
         throw std::runtime_error{"save states work only with the Vulkan renderer"};
+    }
+    if (Nx2Debug::VtxHleActive(system.GPU().Renderer())) {
+        // The game's NVN objects are on the host then, and no save holds them.
+        throw std::runtime_error{"save states do not work with the NVN (VTX-HLE) graphics path"};
     }
 }
 
