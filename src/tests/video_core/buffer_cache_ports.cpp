@@ -1512,6 +1512,7 @@ TEST_CASE("A state restores both sizes of overlapping GPU pages",
         const auto big = [&] {
             memory.Map(0x100000, 0x10000, 0x10000, Tegra::PTEKind::PITCH, true);
         };
+        bool overlapping{};
         SECTION("A partial unmap leaves the small page by itself") {
             small();
             big();
@@ -1525,15 +1526,19 @@ TEST_CASE("A state restores both sizes of overlapping GPU pages",
             MapForRestore(load.system, plan);
             CHECK(memory.GpuToCpuAddress(0x101000) == 0x13000);
             CHECK_FALSE(memory.GpuToCpuAddress(0x102000));
-            return;
         }
         SECTION("The small page splits the logged big page") {
             big();
             small();
+            overlapping = true;
         }
         SECTION("The big page hides the entire small mapping") {
             small();
             big();
+            overlapping = true;
+        }
+        if (!overlapping) {
+            return;
         }
         const auto both = CurrentMaps(load.system, spaces);
         REQUIRE(both.spaces.front().big.size() == 1);

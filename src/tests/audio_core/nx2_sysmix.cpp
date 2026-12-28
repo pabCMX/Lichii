@@ -41,77 +41,80 @@ TEST_CASE("A sysmix load restores the host stream without moving the ring cursor
         restore();
         CHECK(context.sink.streams.empty());
         CHECK(stream.GetState() == 0);
-        return;
     }
-    const u32 cursor = 7;
-    REQUIRE(context.Memory().WriteBlock(Context::Base + 0x44, &cursor, sizeof(cursor)));
-    REQUIRE(stream.Open(5, 2, 48000, 480, 0, 0).IsSuccess());
-    SECTION("Disengaged") {
-        stream.CaptureHostState(capture);
-        REQUIRE(stream.SetEngaged(true).IsSuccess());
-        restore();
-        REQUIRE(context.sink.last);
-        CHECK(context.sink.last->IsPaused());
-        return;
-    }
-    REQUIRE(stream.SetEngaged(true).IsSuccess());
-    context.sink.last->SetSystemVolume(0.25f);
-    stream.CaptureHostState(capture);
-    SECTION("Discard queued output from after the save") {
-        context.sink.last->SetSystemVolume(0.5f);
-        stream.Pump();
-        REQUIRE(context.sink.last->HasPendingAudio());
-        restore();
-        REQUIRE(context.sink.last);
-        CHECK_FALSE(context.sink.last->HasPendingAudio());
-        CHECK(context.sink.last->GetSystemVolume() == 0.5f);
-        return;
-    }
-    stream.Close();
-    bool reopening{};
-    SECTION("Reopen") {
-        REQUIRE(context.sink.streams.empty());
-        reopening = true;
-    }
-    SECTION("Replace a different format") {
-        REQUIRE(stream.Open(2, 6, 48000, 480, 0, 0).IsSuccess());
-    }
-    SECTION("A failed load leaves the live stream running") {
-        REQUIRE(stream.Open(2, 6, 48000, 480, 0, 0).IsSuccess());
-        REQUIRE(stream.SetEngaged(true).IsSuccess());
-        const auto* live = context.sink.last;
-        context.sink.ready = false;
-        saved.preparing = true;
-        CHECK_THROWS_AS(stream.CaptureHostState(capture), std::runtime_error);
-        REQUIRE(context.sink.streams.size() == 1);
-        CHECK(context.sink.streams.front().get() == live);
-        CHECK_FALSE(live->IsPaused());
-        CHECK(context.sink.GetSystemChannels() == 6);
-        return;
-    }
-    SECTION("Host rejected the stream") {
-        SECTION("Open failed") {
-            context.sink.ready = false;
+    SECTION("Open") {
+        const u32 cursor = 7;
+        REQUIRE(context.Memory().WriteBlock(Context::Base + 0x44, &cursor, sizeof(cursor)));
+        REQUIRE(stream.Open(5, 2, 48000, 480, 0, 0).IsSuccess());
+        SECTION("Disengaged") {
+            stream.CaptureHostState(capture);
+            REQUIRE(stream.SetEngaged(true).IsSuccess());
+            restore();
+            REQUIRE(context.sink.last);
+            CHECK(context.sink.last->IsPaused());
         }
-        SECTION("Start failed") {
-            context.sink.fail_start = true;
+        SECTION("Engaged") {
+            REQUIRE(stream.SetEngaged(true).IsSuccess());
+            context.sink.last->SetSystemVolume(0.25f);
+            stream.CaptureHostState(capture);
+            SECTION("Discard queued output from after the save") {
+                context.sink.last->SetSystemVolume(0.5f);
+                stream.Pump();
+                REQUIRE(context.sink.last->HasPendingAudio());
+                restore();
+                REQUIRE(context.sink.last);
+                CHECK_FALSE(context.sink.last->HasPendingAudio());
+                CHECK(context.sink.last->GetSystemVolume() == 0.5f);
+            }
+            SECTION("The output closed after the save") {
+                stream.Close();
+                SECTION("The load opens the stream again") {
+                    bool reopening{};
+                    SECTION("Reopen") {
+                        REQUIRE(context.sink.streams.empty());
+                        reopening = true;
+                    }
+                    SECTION("Replace a different format") {
+                        REQUIRE(stream.Open(2, 6, 48000, 480, 0, 0).IsSuccess());
+                    }
+                    restore();
+                    REQUIRE(context.sink.streams.size() == 1);
+                    REQUIRE(context.sink.last);
+                    if (reopening) {
+                        CHECK(context.sink.last->GetSystemVolume() == 0.25f);
+                    }
+                    CHECK(context.sink.last->GetSystemChannels() == 2);
+                    CHECK(context.sink.GetSystemChannels() == 2);
+                    CHECK_FALSE(context.sink.last->IsPaused());
+                    stream.Pump();
+                    CHECK(stream.GetState() == 2);
+                    CHECK(stream.GetCounters().accepted_frames == 240);
+                }
+                SECTION("A failed load leaves the live stream running") {
+                    REQUIRE(stream.Open(2, 6, 48000, 480, 0, 0).IsSuccess());
+                    REQUIRE(stream.SetEngaged(true).IsSuccess());
+                    const auto* live = context.sink.last;
+                    context.sink.ready = false;
+                    saved.preparing = true;
+                    CHECK_THROWS_AS(stream.CaptureHostState(capture), std::runtime_error);
+                    REQUIRE(context.sink.streams.size() == 1);
+                    CHECK(context.sink.streams.front().get() == live);
+                    CHECK_FALSE(live->IsPaused());
+                    CHECK(context.sink.GetSystemChannels() == 6);
+                }
+                SECTION("Host rejected the stream") {
+                    SECTION("Open failed") {
+                        context.sink.ready = false;
+                    }
+                    SECTION("Start failed") {
+                        context.sink.fail_start = true;
+                    }
+                    CHECK_THROWS_AS(restore(), std::runtime_error);
+                    CHECK(stream.GetState() == 0);
+                }
+            }
         }
-        CHECK_THROWS_AS(restore(), std::runtime_error);
-        CHECK(stream.GetState() == 0);
-        return;
     }
-    restore();
-    REQUIRE(context.sink.streams.size() == 1);
-    REQUIRE(context.sink.last);
-    if (reopening) {
-        CHECK(context.sink.last->GetSystemVolume() == 0.25f);
-    }
-    CHECK(context.sink.last->GetSystemChannels() == 2);
-    CHECK(context.sink.GetSystemChannels() == 2);
-    CHECK_FALSE(context.sink.last->IsPaused());
-    stream.Pump();
-    CHECK(stream.GetState() == 2);
-    CHECK(stream.GetCounters().accepted_frames == 240);
 }
 
 TEST_CASE("A sysmix load discards later microphone samples", "[sysmix][savestate]") {

@@ -491,7 +491,6 @@ TEST_CASE("An NV address space restores allocations and the next free address",
         VideoCore::SaveState::UnmapForRestore(system, plan);
         VideoCore::SaveState::MapForRestore(system, plan);
         CHECK(memory.GpuToCpuAddress(mapped) == before);
-        return;
     }
     SECTION("An unallocated handle must still exist") {
         Devices::nvmap::IocCreateParams other{};
@@ -505,7 +504,6 @@ TEST_CASE("An NV address space restores allocations and the next free address",
         created.loading = true;
         container.GetNvMapFile().CapturePins(capture);
         CHECK_FALSE(created.ok);
-        return;
     }
     SECTION("A live channel owns the GPU mapping") {
         auto channel = module.Open("/dev/nvhost-gpu", session);
