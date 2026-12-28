@@ -219,9 +219,6 @@ void NPad::CaptureStyles(Core::SaveState::HostCapture& capture) {
                               : std::pair{device->GetNpadStyleIndex(), device->IsConnected()};
             device->RestoreStyle(supported, type, connected);
         }
-        if (!same_frontend) {
-            return;
-        }
         for (const auto& [aruid, state] : connections) {
             const auto index = applets.GetIndexFromAruid(aruid);
             if (index >= controller_data.size()) {
@@ -229,6 +226,10 @@ void NPad::CaptureStyles(Core::SaveState::HostCapture& capture) {
             }
             for (size_t j = 0; j < state.size(); ++j) {
                 auto& pad = controller_data[index][j];
+                pad.is_from_save = !same_frontend;
+                if (!same_frontend) {
+                    continue;
+                }
                 pad.is_connected = state[j][0];
                 pad.is_dual_left_connected = state[j][1];
                 pad.is_dual_right_connected = state[j][2];

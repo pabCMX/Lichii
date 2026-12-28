@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <cstring>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -338,4 +340,80 @@ TEST_CASE("A load restores the applet's input permissions, NPad styles and motio
     visit();
     CHECK(saved.ok);
     CHECK(second->IsConnected());
+}
+
+TEST_CASE("After a load with other controllers the game sees the ones of this machine",
+          "[hid][savestate]") {
+    using namespace Service::HID;
+    using Core::HID::NpadIdType;
+    using Core::HID::NpadStyleIndex;
+    using Core::HID::NpadStyleSet;
+    SysmixTests::Context context;
+    auto& system = context.system;
+    auto& kernel = system.Kernel();
+    Service::KernelHelpers::ServiceContext service{system, "hid-other-pads"};
+    auto applets = std::make_shared<AppletResource>(system);
+    std::recursive_mutex mutex;
+    NPad pad{system.HIDCore(), service};
+    pad.SetNpadExternals(applets, &mutex, std::make_shared<HandheldConfig>(), nullptr, nullptr,
+                         nullptr);
+    constexpr u64 game = 1;
+    REQUIRE(applets->RegisterAppletResourceUserId(game, true).IsSuccess());
+    REQUIRE(applets->CreateAppletResource(game).IsSuccess());
+    REQUIRE(pad.RegisterAppletResourceUserId(game).IsSuccess());
+    REQUIRE(pad.ActivateNpadResource(game).IsSuccess());
+    REQUIRE(pad.Activate().IsSuccess());
+    REQUIRE(pad.Activate(game).IsSuccess());
+    applets->EnablePadInput(game, true);
+    SharedMemoryFormat* shared{};
+    REQUIRE(applets->GetSharedMemoryFormat(&shared, game).IsSuccess());
+    const auto configure = [&](NpadIdType id, NpadStyleIndex type, bool connected) {
+        auto* controller = system.HIDCore().GetEmulatedController(id);
+        controller->EnableConfiguration();
+        controller->SetNpadStyleIndex(type);
+        if (connected) {
+            controller->Connect(true);
+        } else {
+            controller->Disconnect();
+        }
+        controller->DisableConfiguration();
+        REQUIRE(controller->IsConnected() == connected);
+    };
+    const auto& first = shared->npad.npad_entry[0].internal_state;
+    const auto& second = shared->npad.npad_entry[1].internal_state;
+
+    const auto both = NpadStyleSet::Fullkey | NpadStyleSet::JoyDual;
+    // What the game accepted at the save: the Joy-Cons of this machine too, or not.
+    for (const auto accepted : {both, NpadStyleSet::Fullkey}) {
+        CAPTURE(accepted);
+        REQUIRE(pad.SetSupportedNpadStyleSet(kernel, game, accepted).IsSuccess());
+        configure(NpadIdType::Player1, NpadStyleIndex::Fullkey, true);
+        configure(NpadIdType::Player2, NpadStyleIndex::Fullkey, true);
+        pad.OnUpdate(kernel);
+        REQUIRE(first.style_tag.raw == NpadStyleSet::Fullkey);
+        REQUIRE(second.style_tag.raw == NpadStyleSet::Fullkey);
+        std::vector<u8> memory(sizeof(shared->npad));
+        std::memcpy(memory.data(), &shared->npad, memory.size());
+        Core::SaveState::Test::PackedEntries saved;
+        Core::SaveState::HostCapture capture{saved};
+        pad.CaptureStyles(capture);
+
+        REQUIRE(pad.SetSupportedNpadStyleSet(kernel, game, both).IsSuccess());
+        configure(NpadIdType::Player1, NpadStyleIndex::JoyconDual, true);
+        configure(NpadIdType::Player2, NpadStyleIndex::Fullkey, false);
+        pad.OnUpdate(kernel);
+        REQUIRE(first.style_tag.raw == NpadStyleSet::JoyDual);
+        REQUIRE(second.style_tag.raw == NpadStyleSet::None);
+
+        std::memcpy(static_cast<void*>(&shared->npad), memory.data(), memory.size());
+        saved.loading = true;
+        pad.CaptureStyles(capture);
+        REQUIRE(saved.ok);
+        pad.OnUpdate(kernel);
+        const bool plays = accepted == both;
+        CHECK(first.style_tag.raw == (plays ? NpadStyleSet::JoyDual : NpadStyleSet::None));
+        CHECK(first.device_type.fullkey.Value() == 0);
+        CHECK(second.style_tag.raw == NpadStyleSet::None);
+        CHECK_FALSE(system.HIDCore().GetEmulatedController(NpadIdType::Player2)->IsConnected());
+    }
 }
