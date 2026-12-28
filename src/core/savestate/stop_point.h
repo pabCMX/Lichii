@@ -222,6 +222,10 @@ public:
                                             Kernel::KThread& thread);
     static void CheckSaveWaits(Kernel::KernelCore& kernel, Kernel::KProcess& game,
                                std::vector<std::string>& problems);
+    /// True while the game has a play report request open (prepo's IAsyncContext) or holds its
+    /// event. The game closes both a moment later. A state holds no such request, so a file saved
+    /// with the event does not load, and no file loads while the event exists.
+    [[nodiscard]] static bool PlayReportRequestOpen(Kernel::KernelCore& kernel);
     /// The threads of a process as they are now. The machine must be stopped.
     [[nodiscard]] static std::vector<ThreadAtStop> ThreadsOf(Kernel::KProcess& process);
 

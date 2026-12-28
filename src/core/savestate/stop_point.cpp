@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstring>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 
 #include <fmt/format.h>
@@ -18,6 +19,7 @@
 #include "core/debugger/nx2_report_parts.h"
 #include "core/hardware_properties.h"
 #include "core/hle/kernel/k_client_session.h"
+#include "core/hle/kernel/k_event.h"
 #include "core/hle/kernel/k_handle_table.h"
 #include "core/hle/kernel/k_light_lock.h"
 #include "core/hle/kernel/k_process.h"
@@ -243,6 +245,10 @@ void StopPoint::Attempts(Clock::time_point deadline) {
             // A host function waits for a syncpoint value. It is not part of a state.
             report.quiet = false;
             report.problems.emplace_back("an action waits for a syncpoint");
+        }
+        if (options.gpu_boundary && PlayReportRequestOpen(system.Kernel())) {
+            report.quiet = false;
+            report.problems.emplace_back("the game has a play report request open");
         }
         for (const ThreadAtStop& thread : report.threads) {
             if (!thread.at_rest) {
@@ -770,6 +776,18 @@ void StopPoint::CheckSaveWaits(Kernel::KernelCore& kernel, Kernel::KProcess& gam
                                            thread.GetThreadId(), thread.GetCurrentSvcPlusOne() - 1));
         }
     }
+}
+
+bool StopPoint::PlayReportRequestOpen(Kernel::KernelCore& kernel) {
+    // The service process prepo owns no other event.
+    bool open = false;
+    kernel.ObjectListContainer().ForEachObject([&open](Kernel::KAutoObjectWithList& object) {
+        if (object.DynamicCast<const Kernel::KEvent*>() != nullptr) {
+            const Kernel::KProcess* const owner = object.GetOwner();
+            open |= owner != nullptr && std::string_view{owner->GetName()} == "prepo";
+        }
+    });
+    return open;
 }
 
 bool StopPoint::RanWaitsRebuilt(bool add_problems) {

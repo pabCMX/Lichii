@@ -190,6 +190,52 @@ TEST_CASE("A thread whose wait ends at the stop leaves its call and suspends the
     kernel.UnregisterKernelObject(&bootstrap);
 }
 
+TEST_CASE("The stop sees a play report request until its event is gone", "[core][savestate]") {
+    ScopedSystemTestContext environment;
+    Core::System system;
+    system.Initialize();
+    auto& kernel = system.Kernel();
+    Kernel::KThread bootstrap{kernel};
+    REQUIRE(Kernel::KThread::InitializeDummyThread(system, &bootstrap, nullptr).IsSuccess());
+    kernel.SetCurrentEmuThread(&bootstrap);
+    kernel.Initialize();
+    const auto make_event = [&](Kernel::Svc::CreateProcessParameter parameter) {
+        auto* const process = Kernel::KProcess::Create(kernel);
+        REQUIRE(process->Initialize(kernel, parameter, kernel.GetSystemResourceLimit(), false)
+                    .IsSuccess());
+        Kernel::KProcess::Register(kernel, process);
+        Kernel::KScopedResourceReservation reservation(kernel, process,
+                                                       Kernel::LimitableResource::EventCountMax);
+        REQUIRE(reservation.Succeeded());
+        auto* const event = Kernel::KEvent::Create(kernel);
+        event->Initialize(kernel, process);
+        reservation.Commit();
+        Kernel::KEvent::Register(kernel, event);
+        process->Close(kernel);
+        return event;
+    };
+
+    auto* const other = make_event({.name = {"psc"}});
+    CHECK_FALSE(StopPoint::PlayReportRequestOpen(kernel));
+    auto* const event = make_event({.name = {"prepo"}});
+    CHECK(StopPoint::PlayReportRequestOpen(kernel));
+    // The service closes its request, and the game still has its handle to the event.
+    auto& handle = event->GetReadableEvent();
+    REQUIRE(handle.Open(kernel));
+    handle.Close(kernel);
+    event->Close(kernel);
+    CHECK(StopPoint::PlayReportRequestOpen(kernel));
+    handle.Close(kernel);
+    CHECK_FALSE(StopPoint::PlayReportRequestOpen(kernel));
+
+    other->GetReadableEvent().Close(kernel);
+    other->Close(kernel);
+    system.CoreTiming().ClearPendingEvents();
+    kernel.Shutdown();
+    kernel.SetCurrentEmuThread(nullptr);
+    kernel.UnregisterKernelObject(&bootstrap);
+}
+
 // Resume(SuspendType::System) runs only a thread that no other suspend holds. A thread that the
 // debugger holds too would not leave its call, and the stop would wait for it in vain.
 TEST_CASE("The stop lets only a thread that the system suspend alone holds leave its call",
