@@ -1550,6 +1550,18 @@ TEST_CASE("A state restores both sizes of overlapping GPU pages",
             CHECK(memory.GpuToCpuAddress(0x101000) == 0x13000);
             CHECK_FALSE(memory.GpuToCpuAddress(0x102000));
         }
+        SECTION("A small page in a big reservation") {
+            memory.MapSparse(0x100000, 0x10000, true);
+            small();
+            const auto reserved = CurrentMaps(load.system, spaces);
+            REQUIRE(reserved.spaces.front().maps.size() == 1);
+            REQUIRE(reserved.spaces.front().big.size() == 1);
+            UnmapForRestore(load.system, PlanMapRestore(load.system, saved, {}, spaces));
+            MapForRestore(load.system, PlanMapRestore(load.system, reserved, {}, spaces));
+            const auto again = CurrentMaps(load.system, spaces);
+            CHECK(again.spaces.front().maps == reserved.spaces.front().maps);
+            CHECK(again.spaces.front().big == reserved.spaces.front().big);
+        }
         SECTION("The small page splits the logged big page") {
             big();
             small();

@@ -4,6 +4,7 @@
 // The GPU memory side of a save state: the GPU and device maps, the fence work, the buffers.
 
 #include <algorithm>
+#include <functional>
 #include <memory>
 #include <map>
 #include <utility>
@@ -311,12 +312,15 @@ MapRestore PlanMapRestore(Core::System& system, const MapTables& saved,
         auto change = Common::SaveState::DiffMaps(space.maps, old->maps);
         if (!space.big.empty() || !old->big.empty()) {
             // Unmap clears both PTEs. Diff each page size separately, then
-            // replay both tables in the affected big pages.
+            // replay both tables in the affected big pages. The big reservations go first:
+            // each drops the small pages under it.
             const auto diff = Common::SaveState::DiffMaps(space.big, old->big);
             change.unmap.insert(change.unmap.end(), diff.unmap.begin(), diff.unmap.end());
             change.map.insert(change.map.end(), diff.map.begin(), diff.map.end());
-            auto layers = old->maps;
-            layers.insert(layers.end(), old->big.begin(), old->big.end());
+            auto layers = old->big;
+            const auto mapped = std::ranges::stable_partition(layers, std::logical_not{},
+                                                              &MapRun::linear);
+            layers.insert(mapped.begin(), old->maps.begin(), old->maps.end());
             change = WholePages(change, layers, big, big);
         } else {
             change = WholePages(change, old->maps, u64{1} << geometry.page_bits, big);
