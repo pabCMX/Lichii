@@ -13,11 +13,18 @@
 
 namespace Service::FileSystem {
 
+std::string SaveFolderName(FileSys::SaveDataSpaceId space,
+                           const FileSys::SaveDataAttribute& owner) {
+    return fmt::format("space {} type {} title {:016X} user {:016X}{:016X} save {:016X}",
+                       static_cast<u8>(space), static_cast<u8>(owner.type), owner.program_id,
+                       owner.user_id[1], owner.user_id[0], owner.system_save_data_id);
+}
+
 IFileSystem::IFileSystem(Core::System& system_, FileSys::VirtualDir dir_, SizeGetter size_getter_,
-                         bool is_save_data)
+                         std::string save_folder_)
     : ServiceFramework{system_, "IFileSystem"},
-      backend{std::make_unique<FileSys::Fsa::IFileSystem>(dir_, is_save_data)},
-      size_getter{std::move(size_getter_)} {
+      backend{std::make_unique<FileSys::Fsa::IFileSystem>(dir_, !save_folder_.empty())},
+      save_folder{std::move(save_folder_)}, size_getter{std::move(size_getter_)} {
     static const FunctionInfo functions[] = {
         {0, D<&IFileSystem::CreateFile>, "CreateFile"},
         {1, D<&IFileSystem::DeleteFile>, "DeleteFile"},

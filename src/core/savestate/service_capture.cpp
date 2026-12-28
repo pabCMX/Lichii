@@ -25,6 +25,7 @@
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/service/audio/hardware_opus_decoder.h"
 #include "core/hle/service/audio/hardware_opus_decoder_manager.h"
+#include "core/hle/service/filesystem/fsp/fs_i_filesystem.h"
 #include "core/hle/service/hle_ipc.h"
 #include "core/hle/service/nvdrv/core/container.h"
 #include "core/hle/service/nvdrv/core/syncpoint_manager.h"
@@ -273,6 +274,39 @@ void CaptureSessionModes(const SessionsByPlace& sessions, HostCapture& capture) 
             },
             identity);
     }
+}
+
+std::set<std::string> OpenSaveFolders(const SessionsByPlace& sessions) {
+    std::set<std::string> folders;
+    const auto add = [&folders](Service::SessionRequestHandler& handler) {
+        if (HandlerNamed(handler, "IFileSystem")) {
+            folders.insert(static_cast<Service::FileSystem::IFileSystem&>(handler).GetSaveFolder());
+        }
+    };
+    for (const auto& [place, manager] : sessions) {
+        if (manager->HasSessionHandler()) {
+            add(manager->SessionHandler());
+        }
+        for (const auto& handler : manager->CopyHostState().domain_handlers) {
+            if (handler) {
+                add(*handler);
+            }
+        }
+    }
+    folders.erase(std::string{});
+    return folders;
+}
+
+std::set<std::string> OpenSaveFolders(System& system) {
+    SessionsByPlace sessions;
+    system.Kernel().ForEachServerManager([&](Service::ServerManager& manager) {
+        manager.ForEachSession([&](const Service::ServerManager::SessionView& view) {
+            if (view.manager != nullptr) {
+                sessions.emplace_back(0, view.manager.get());
+            }
+        });
+    });
+    return OpenSaveFolders(sessions);
 }
 
 void RestoreOpusRoot(Service::SessionRequestManager& manager,

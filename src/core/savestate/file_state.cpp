@@ -1,10 +1,12 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <chrono>
 #include <exception>
 #include <fstream>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -32,6 +34,7 @@
 #include "core/savestate/guest_memory.h"
 #include "core/savestate/kernel_image.h"
 #include "core/savestate/manager.h"
+#include "core/savestate/service_capture.h"
 #include "core/savestate/store_prefill.h"
 #include "core/savestate/thread_rebuild.h"
 
@@ -467,7 +470,8 @@ json SaveStateFiles(System& system, const std::filesystem::path& folder,
 }
 
 json LoadStateFiles(System& system, const std::filesystem::path& folder,
-                    const StopOptions& stop_options, Common::SaveState::Progress* progress) {
+                    const StopOptions& stop_options, Common::SaveState::Progress* progress,
+                    bool any_save_folder) {
     const auto session = system.SaveStates().FileSession();
     // The share of each part in the time of a load: the stop, the checks and the maps up to
     // the memory image, its restore, and the GPU and threads after it.
@@ -583,6 +587,12 @@ json LoadStateFiles(System& system, const std::filesystem::path& folder,
     }
     if (!gpu_refusal.empty()) {
         throw Refusal{Refusal::Kind::Changed, gpu_refusal};
+    }
+    if (!any_save_folder &&
+        !std::ranges::includes(
+            OpenSaveFolders(system),
+            kernel_file->layout.at("save_folders").get<std::set<std::string>>())) {
+        throw Refusal{Refusal::Kind::SaveFolder, "the state uses another save folder"};
     }
     EndHostOnlyStateForLoad();
     try {

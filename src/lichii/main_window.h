@@ -520,8 +520,10 @@ private slots:
     /// Save State (true) or Load State of a slot (1 to 5) of the Emulation menu. The work runs
     /// on another thread. The state toast over the game and the status bar show its start and
     /// its result.
-    void StartStateAction(int slot, bool save);
+    void StartStateAction(int slot, bool save, bool any_save_folder = false);
     void OnStateActionDone();
+    /// Asks before a load that makes the game write into another save folder than at the save.
+    bool AskSaveFolderLoad(int slot);
     /// Checks for decryption keys; `prompt` asks to install them when they are missing.
     void OnCheckFirmwareDecryption(bool prompt = true);
 #ifdef __unix__
@@ -786,6 +788,8 @@ private:
         bool done{};
         QString mark;
         QString message;
+        /// The slot of a load that needs the player's yes: the state uses another save folder.
+        int ask_slot{};
     };
     /// The Save State and Load State submenus, in the menu bar's and the running title bar's
     /// Emulation menu, and their slot actions.

@@ -988,6 +988,7 @@ nlohmann::json SaveKernelImageAtStop(System& system, const std::filesystem::path
                       {"linear_offset", Hex(LinearOffset(system))},
                       {"game_layout", GameLayout(system)},
                       {"application_build_id", system.GetApplicationProcessBuildID()},
+                      {"save_folders", OpenSaveFolders(system)},
                       {"kernel_entries", kernel_entries},
                       {"roles", roles}};
     const std::string layout_text = layout.dump();

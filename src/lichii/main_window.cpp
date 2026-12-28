@@ -2836,8 +2836,16 @@ void MainWindow::ConnectMenuEvents() {
         connect_menu(save_state_actions[slot - 1], [this, slot] { StartStateAction(slot, true); });
         connect_menu(load_state_actions[slot - 1], [this, slot] { StartStateAction(slot, false); });
     }
-    connect(&state_watcher, &QFutureWatcher<StateActionResult>::finished, this,
-            &MainWindow::OnStateActionDone);
+    connect(&state_watcher, &QFutureWatcher<StateActionResult>::finished, this, [this] {
+        const int slot = state_busy ? state_watcher.result().ask_slot : 0;
+        // The action stays busy during the question, so a pause waits. A stop of the game ends it.
+        if (slot != 0 && AskSaveFolderLoad(slot) && state_busy) {
+            state_busy = false;
+            StartStateAction(slot, false, true);
+        } else {
+            OnStateActionDone();
+        }
+    });
     state_progress_timer.setInterval(100);
     connect(&state_progress_timer, &QTimer::timeout, this, [this] {
         if (state_toast != nullptr && state_progress != nullptr) {
@@ -8372,7 +8380,7 @@ void MainWindow::ShowStateToast(Spotlight::StateToast::Tone tone, const QString&
     }
 }
 
-void MainWindow::StartStateAction(int slot, bool save) {
+void MainWindow::StartStateAction(int slot, bool save, bool any_save_folder) {
     using SaveStateActions::Start;
     using Tone = Spotlight::StateToast::Tone;
     const std::filesystem::path folder = StateSlotFolder(slot);
@@ -8422,7 +8430,7 @@ void MainWindow::StartStateAction(int slot, bool save) {
     }
     state_progress_timer.start();
 
-    state_watcher.setFuture(QtConcurrent::run([slot, save, folder, place,
+    state_watcher.setFuture(QtConcurrent::run([slot, save, any_save_folder, folder, place,
                                                progress = state_progress] {
         using Kind = Core::SaveState::Refusal::Kind;
         // The game must reach a point where its GPU work is done and each service loop waits.
@@ -8464,8 +8472,8 @@ void MainWindow::StartStateAction(int slot, bool save) {
                                          .arg(report.value("ms", 0.0) / 1000.0, 0, 'f', 1)
                                          .arg(written_mib / 1024.0, 0, 'f', 1)};
             } else {
-                const auto report = Core::SaveState::LoadStateFiles(*QtCommon::system, folder, stop,
-                                                                    progress.get());
+                const auto report = Core::SaveState::LoadStateFiles(
+                    *QtCommon::system, folder, stop, progress.get(), any_save_folder);
                 result = {.done = true,
                           .mark = tr("Slot %1 loaded").arg(slot),
                           .message = tr("Slot %1 loaded in %2 s.")
@@ -8494,6 +8502,10 @@ void MainWindow::StartStateAction(int slot, bool save) {
                 result.message =
                     save ? failed.arg(tr("%1. Try again later. The slot is unchanged.").arg(reason))
                          : failed.arg(tr("%1. Try again later.").arg(reason));
+                break;
+            case Kind::SaveFolder:
+                result.message = failed.arg(tr("it uses another save folder."));
+                result.ask_slot = slot;
                 break;
             case Kind::Storage:
                 result.mark += save ? tr(": the file could not be written")
@@ -8531,6 +8543,15 @@ void MainWindow::OnStateActionDone() {
         auto_paused = !pause; // the player's pause is not one that Lichii ends itself
         OnPauseGame();
     }
+}
+
+bool MainWindow::AskSaveFolderLoad(int slot) {
+    return QMessageBox::warning(
+               this, tr("Load Slot %1").arg(slot),
+               tr("This state was saved with another save folder, for example by another user "
+                  "profile. If you load it, the game can overwrite the saves of the current "
+                  "profile.\n\nLoad it anyway?"),
+               QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes;
 }
 
 void MainWindow::OnReportBug() {

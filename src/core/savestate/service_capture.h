@@ -6,6 +6,8 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -41,6 +43,11 @@ void CaptureIdlePolls(HostCapture& capture, const IdlePolls& live, const PollRes
 void CaptureDeferredRequest(HostCapture& capture, u64 place, Service::HLERequestContext& context);
 
 void CaptureSessionModes(const SessionsByPlace& sessions, HostCapture& capture);
+
+/// The save folders that the game has open. A load keeps this machine's open folders, so a
+/// state of another user profile makes the game write into the folder of this one.
+[[nodiscard]] std::set<std::string> OpenSaveFolders(const SessionsByPlace& sessions);
+[[nodiscard]] std::set<std::string> OpenSaveFolders(System& system);
 
 /// An Opus decoder that a hwopus domain holds open: its session by place (the offset of the
 /// session's kernel object in the KSession slab heap, the lowest of the sessions that share

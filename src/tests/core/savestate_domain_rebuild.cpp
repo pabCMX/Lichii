@@ -2,10 +2,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <memory>
+#include <set>
+#include <string>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "core/file_sys/vfs/vfs_vector.h"
+#include "core/hle/service/filesystem/fsp/fs_i_filesystem.h"
 #include "core/hle/service/hle_ipc.h"
 #include "core/hle/service/server_manager.h"
 #include "core/savestate/service_capture.h"
@@ -255,4 +259,42 @@ TEST_CASE("A load needs each open child of the file and keeps the others", "[cor
     CHECK_FALSE(loads(client));
     CHECK(loads(empty));
     CHECK_FALSE(manager.DomainHandler(3).expired());
+}
+
+TEST_CASE("The open save folders name the profile", "[core][savestate]") {
+    using namespace Core::SaveState;
+    using namespace FileSys;
+    namespace FS = Service::FileSystem;
+    SysmixTests::Context context;
+    auto& system = context.system;
+    Service::ServerManager server{system};
+    server.SkipLoop();
+    const auto save_of = [](u64 user) {
+        return FS::SaveFolderName(SaveDataSpaceId::User,
+                                  SaveDataAttribute::Make(0, SaveDataType::Account, {user, 0}, 0));
+    };
+    const auto mount = [&](std::string save) {
+        return std::make_shared<FS::IFileSystem>(system, std::make_shared<VectorVfsDirectory>(),
+                                                 FS::SizeGetter{}, std::move(save));
+    };
+    using Folders = std::set<std::string>;
+    CHECK(save_of(1) != save_of(2));
+
+    // One folder is a child of a domain, the other is a session of its own.
+    Service::SessionRequestManager domain{system.Kernel(), server};
+    domain.SetSessionHandler(std::make_shared<Named>(system.Kernel(), "fsp-srv"));
+    domain.ConvertToDomain();
+    Service::SessionRequestManager plain{system.Kernel(), server};
+    plain.SetSessionHandler(std::make_shared<Named>(system.Kernel(), "service"));
+    const SessionsByPlace sessions{{4, &domain}, {8, &domain}, {12, &plain}};
+    CHECK(OpenSaveFolders(sessions).empty());
+    domain.SetDomainHandler(2, mount(save_of(1)));
+    CHECK(OpenSaveFolders(sessions) == Folders{save_of(1)});
+    plain.SetSessionHandler(mount(save_of(2)));
+    CHECK(OpenSaveFolders(sessions) == Folders{save_of(1), save_of(2)});
+    domain.CloseDomainHandler(2);
+    CHECK(OpenSaveFolders(sessions) == Folders{save_of(2)});
+    // Another folder of the game, for example the SD card, holds no save data.
+    plain.SetSessionHandler(mount({}));
+    CHECK(OpenSaveFolders(sessions).empty());
 }

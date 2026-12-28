@@ -7,6 +7,7 @@
 
 #include "common/common_funcs.h"
 #include "core/file_sys/fs_filesystem.h"
+#include "core/file_sys/fs_save_data_types.h"
 #include "core/file_sys/fsa/fs_i_filesystem.h"
 #include "core/file_sys/vfs/vfs.h"
 #include "core/hle/service/cmif_types.h"
@@ -23,10 +24,19 @@ namespace Service::FileSystem {
 class IFile;
 class IDirectory;
 
+/// The name of a save folder in a save state: whose save data it holds. It is the same on each PC.
+std::string SaveFolderName(FileSys::SaveDataSpaceId space, const FileSys::SaveDataAttribute& owner);
+
 class IFileSystem final : public ServiceFramework<IFileSystem> {
 public:
     explicit IFileSystem(Core::System& system_, FileSys::VirtualDir dir_, SizeGetter size_getter_,
-                         bool is_save_data = false);
+                         std::string save_folder_ = {});
+
+    /// The SaveFolderName of the save data that this object reads and writes. Empty for a folder
+    /// that is no save data.
+    [[nodiscard]] const std::string& GetSaveFolder() const {
+        return save_folder;
+    }
 
     Result CreateFile(const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> path, s32 option,
                       s64 size);
@@ -59,6 +69,7 @@ public:
 
 private:
     std::unique_ptr<FileSys::Fsa::IFileSystem> backend;
+    std::string save_folder;
     SizeGetter size_getter;
 };
 

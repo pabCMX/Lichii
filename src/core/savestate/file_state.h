@@ -55,13 +55,15 @@ nlohmann::json SaveStateFiles(System& system, const std::filesystem::path& folde
 ///
 /// Throws Refusal when it refuses: Busy as for a save, Storage when a file is not there or
 /// cannot be read, Changed when the state does not fit this machine (another build, another
-/// layout, threads or events that cannot be paired). Nothing was changed then, and the game
-/// runs on. Throws std::runtime_error when the load failed part way: the game's state is
+/// layout, threads or events that cannot be paired), SaveFolder when the state has a save folder
+/// open that is not open here and `any_save_folder` is false. Nothing was changed then, and the
+/// game runs on. Throws std::runtime_error when the load failed part way: the game's state is
 /// damaged, and the game stays stopped.
 ///
 /// `progress` is as for SaveStateFiles.
 nlohmann::json LoadStateFiles(System& system, const std::filesystem::path& folder,
                               const StopOptions& stop,
-                              Common::SaveState::Progress* progress = nullptr);
+                              Common::SaveState::Progress* progress = nullptr,
+                              bool any_save_folder = false);
 
 } // namespace Core::SaveState

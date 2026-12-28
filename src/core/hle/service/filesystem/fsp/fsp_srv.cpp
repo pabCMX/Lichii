@@ -320,8 +320,9 @@ Result FSP_SRV::OpenSaveDataFileSystem(OutInterface<IFileSystem> out_interface,
         break;
     }
 
-    *out_interface = std::make_shared<IFileSystem>(system, std::move(dir),
-                                                   SizeGetter::FromStorageId(fsc, id), true);
+    *out_interface =
+        std::make_shared<IFileSystem>(system, std::move(dir), SizeGetter::FromStorageId(fsc, id),
+                                      SaveFolderName(space_id, attribute));
 
     R_SUCCEED();
 }
@@ -367,8 +368,9 @@ Result FSP_SRV::OpenSaveDataFileSystemBySystemSaveDataId(OutInterface<IFileSyste
         break;
     }
 
-    *out_interface = std::make_shared<IFileSystem>(system, std::move(dir),
-                                                   SizeGetter::FromStorageId(fsc, id), true);
+    *out_interface =
+        std::make_shared<IFileSystem>(system, std::move(dir), SizeGetter::FromStorageId(fsc, id),
+                                      SaveFolderName(space_id, attribute));
 
     R_SUCCEED();
 }

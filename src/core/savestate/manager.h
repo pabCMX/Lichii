@@ -40,6 +40,9 @@ public:
         /// The game holds something now that a state cannot hold, for example the images of
         /// a movie that plays at a save, or a Joy-Con 2 mouse session. Another moment can work
         Moment,
+        /// A load: the game would write its saves into another folder than at the save. The
+        /// player can allow it.
+        SaveFolder,
     };
 
     Refusal(Kind kind_, const std::string& text) : std::runtime_error{text}, kind{kind_} {}
