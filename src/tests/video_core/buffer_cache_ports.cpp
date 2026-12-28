@@ -1406,6 +1406,29 @@ TEST_CASE("A GPU load clears a subchannel bound after the save", "[video_core][s
     });
 }
 
+TEST_CASE("A GPU state holds the Switch 2 macros while a Switch 1 applet has a channel",
+          "[video_core][savestate]") {
+    const bool ampere = Tegra::g_nx2_ampere.exchange(true);
+    SCOPE_EXIT {
+        Tegra::g_nx2_ampere.store(ampere);
+    };
+    WithStateChannel([](Tests::LoadGpu& load, Tegra::Control::ChannelState& game) {
+        auto& gpu = load.system.GPU();
+        auto applet = gpu.AllocateChannel();
+        applet->memory_manager = game.memory_manager;
+        applet->maxwell_process = true;
+        gpu.InitChannel(*applet, 0);
+        const auto positions = game.payload->maxwell_3d.GetNativeMacroPositions();
+        const TestTempFile file{"macros.gpu"};
+        std::string error;
+        positions[3] = 0x1234;
+        REQUIRE(VideoCore::SaveState::Save(load.system, file.path, error));
+        positions[3] = 0;
+        REQUIRE(VideoCore::SaveState::Load(load.system, file.path, error));
+        CHECK(positions[3] == 0x1234);
+    });
+}
+
 TEST_CASE("A GPU state replaces the live samples count on load", "[video_core][savestate]") {
     Tests::WithLoadGpu([](Tests::LoadGpu& load) {
         const TestTempFile file{"samples.gpu"};

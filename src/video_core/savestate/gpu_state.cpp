@@ -87,6 +87,15 @@ void Settle(Tegra::GPU& gpu) {
     }
 }
 
+/// A channel that has the shared Switch 2 macros, if there is one. That of a Switch 1 applet over
+/// a Switch 2 game has its own.
+Tegra::Control::ChannelState* GlobalsChannel(
+    std::span<const std::shared_ptr<Tegra::Control::ChannelState>> channels) {
+    const auto it = std::ranges::find_if(
+        channels, [](const auto& channel) { return StateAccess::HasSharedMacros(*channel); });
+    return it != channels.end() ? it->get() : nullptr;
+}
+
 using Clock = std::chrono::steady_clock;
 constexpr std::chrono::milliseconds PresentWaitLimit{2000};
 
@@ -326,16 +335,15 @@ bool Save(Core::System& system, const std::filesystem::path& file, std::string& 
                 static_cast<u32>(std::distance(order.begin(), it));
         }
     }
-    Tegra::Control::ChannelState* any_channel = nullptr;
-    for (const auto& channel : LiveChannels(gpu)) {
+    const auto live = LiveChannels(gpu);
+    for (const auto& channel : live) {
         writer.WritePod(RecordType::Channel,
                         ChannelRecord{channel->bind_id,
                                       AddressSpaceId(system, *channel->memory_manager),
                                       channel->program_id});
         StateAccess::CaptureChannel(writer, *channel, carry);
-        any_channel = channel.get();
     }
-    StateAccess::CaptureGlobals(writer, any_channel, system.Host1x().GetSyncpointManager());
+    StateAccess::CaptureGlobals(writer, GlobalsChannel(live), system.Host1x().GetSyncpointManager());
     std::vector<std::pair<DAddr, u64>> native_order;
     SamplesRecord samples;
     RunOnGpuBack([&system, &native_order, &samples] {
@@ -380,7 +388,7 @@ std::string CheckLoad(Core::System& system, const std::filesystem::path& file,
         upload_budget = u64{1} << 32;
     }
     const auto live = LiveChannels(system.GPU());
-    auto* any_channel = live.empty() ? nullptr : live.back().get();
+    auto* const any_channel = GlobalsChannel(live);
     auto& syncpoints = system.Host1x().GetSyncpointManager();
     // Read in CaptureChannel and CaptureGlobals order. Every record must occur exactly once.
     const auto read_state = [&](StateKind kind, Tegra::Control::ChannelState* channel = nullptr) {
@@ -444,8 +452,7 @@ std::string CheckLoad(Core::System& system, const std::filesystem::path& file,
             return fmt::format("missing or damaged state for GPU channel {}", channel->bind_id);
         }
     }
-    if ((any_channel && StateAccess::HasSharedMacros(*any_channel) &&
-         !read_state(StateKind::MacroContext)) ||
+    if ((any_channel && !read_state(StateKind::MacroContext)) ||
         !read_state(StateKind::QmdStates) || !read_state(StateKind::Syncpoints) ||
         !read_state(StateKind::SemaphoreRegions) || !read_state(StateKind::DirectReleaseWords) ||
         !read_state(StateKind::AcquiredWords) || !read_state(StateKind::WrittenPages) ||
@@ -481,7 +488,7 @@ bool Load(Core::System& system, GpuSnapshot& snapshot, std::string& error) {
     for (const auto& channel : live) {
         channels.emplace(channel->bind_id, channel.get());
     }
-    auto* any_channel = live.empty() ? nullptr : live.back().get();
+    auto* const any_channel = GlobalsChannel(live);
 
     // Presents of the time before the load that wait for the renderer's owner do not show.
     gpu.DropDueComposites();
